@@ -28,6 +28,15 @@ from backend.core.schemas import (
     RagSource,
     StaffActionRequest,
 )
+from backend.services.email_notifier import (
+    OutboxEmailOut,
+    TriggerType,
+    build_email,
+    deliver_email,
+    email_title,
+    mailbox,
+    resolve_recipient,
+)
 
 
 class WorkflowError(Exception):
@@ -77,6 +86,11 @@ WHERE l.incident_id = ? ORDER BY a.id
 """
 NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
 PRIORITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+NEXT_PRIORITY = {"low": "medium", "medium": "high", "high": "critical", "critical": "critical"}
+OUTBOX_QUERY = """
+SELECT o.*, i.category, i.is_sensitive_conflict
+FROM notifications_outbox o JOIN incidents i ON i.id = o.incident_id
+"""
 
 
 def _insert(db, table, values):
@@ -146,7 +160,7 @@ def _detail(db, row, role="staff"):
             "recommended_action": "",
             "recommended_department_id": "",
             "recommended_department_name": "",
-            "role_notice": "Студенту доступны статус и краткое описание обращения.",
+            "role_notice": "Студенту доступны статус и краткая сводка по категории обращения.",
         })
 
     members = _members(db, row["id"])
@@ -161,7 +175,7 @@ def _detail(db, row, role="staff"):
             data["text"] = "" if protected else data["redacted_text"]
             data["clarification_answer"] = None
             if protected:
-                data.update(redacted_text="", pii_detected=[], link_reason=None,
+                data.update(redacted_text="", pii_detected=[], building=None, room=None, link_reason=None,
                             disputed_reason=None, clarification_question=None)
         appeals.append(AppealDetail.model_validate(data))
 
@@ -189,9 +203,11 @@ def _detail(db, row, role="staff"):
             ),
             recommended_action="",
             rag_sources=[],
+            building=None,
+            room=None,
         )
     graph = pipeline.build_evidence_graph(
-        fields["title"], row["category"], row["building"], row["room"],
+        fields["title"], row["category"], fields["building"], fields["room"],
         row["recommended_department_name"], row["priority"] == "critical",
         [appeal.model_dump() for appeal in appeals],
     ) if appeals else EvidenceGraph()
@@ -255,6 +271,29 @@ def _reopen_fields(row):
     return {"status": "reopened", "reopen_count": row["reopen_count"] + (row["status"] != "reopened")}
 
 
+def _outbox_email(row) -> OutboxEmailOut:
+    return OutboxEmailOut.model_validate(dict(row) | {
+        "incident_title": email_title(row["category"], row["is_sensitive_conflict"]),
+    })
+
+
+def _record_email(db, incident, trigger: TriggerType, recipient=None):
+    department = db.execute(
+        "SELECT data FROM departments WHERE id = ?", (incident["recommended_department_id"],)
+    ).fetchone()
+    contact = DepartmentIn.model_validate_json(department["data"]).escalation_contact if department else None
+    subject, body = build_email(incident, trigger)
+    email_id = _insert(db, "notifications_outbox", {
+        "incident_id": incident["id"],
+        "recipient": resolve_recipient(recipient, contact),
+        "subject": subject,
+        "body": body,
+        "status": "outbox_demo",
+        "trigger_type": trigger,
+    })
+    return _outbox_email(db.execute(OUTBOX_QUERY + " WHERE o.id = ?", (email_id,)).fetchone())
+
+
 class Repository:
     def __init__(self, db):
         self.db = db
@@ -265,11 +304,54 @@ class Repository:
 
     def reset_incidents(self):
         with self.db.transaction(write=True) as db:
+            db.execute("DELETE FROM notifications_outbox")
             db.execute("DELETE FROM incident_events")
             db.execute("DELETE FROM incident_appeals")
             db.execute("UPDATE incidents SET superseded_by = NULL")
             db.execute("DELETE FROM incidents")
             db.execute("DELETE FROM appeals")
+
+    def _deliver(self, email: OutboxEmailOut) -> OutboxEmailOut:
+        # Network I/O starts after the incident change and outbox entry are committed.
+        status, error = deliver_email(email)
+        if status != email.status:
+            with self.db.transaction(write=True) as db:
+                db.execute(
+                    "UPDATE notifications_outbox SET status = ?, error_message = ? WHERE id = ?",
+                    (status, error, email.id),
+                )
+        return email.model_copy(update={"status": status, "error_message": error})
+
+    def notify(self, incident_id: int, recipient: str | None, trigger: TriggerType, note: str | None):
+        normalized = mailbox(recipient)
+        if recipient and recipient.strip() and normalized is None:
+            raise WorkflowError(422, "VALIDATION_ERROR", "Укажите корректный адрес получателя.", field="recipient")
+        with self.db.transaction(write=True) as db:
+            email = _record_email(db, _incident(db, incident_id), trigger, normalized)
+            _event(db, incident_id, "notify_email", "staff", note or "",
+                   notification_id=email.id, trigger_type=trigger)
+        return self._deliver(email)
+
+    def outbox(self, incident_id: int | None):
+        condition = " WHERE o.incident_id = ?" if incident_id is not None else ""
+        parameters = (incident_id,) if incident_id is not None else ()
+        with self.db.transaction() as db:
+            return [_outbox_email(row) for row in db.execute(OUTBOX_QUERY + condition + " ORDER BY o.id DESC", parameters)]
+
+    def simulate_sla(self, incident_id: int):
+        with self.db.transaction(write=True) as db:
+            row = _incident(db, incident_id)
+            previous_priority = row["priority"]
+            priority = NEXT_PRIORITY[previous_priority]
+            sla_note = ("Смоделировано нарушение SLA. Приоритет повышен." if priority != previous_priority
+                        else "Смоделировано нарушение SLA. Приоритет уже максимальный.")
+            _update_incident(db, incident_id, priority=priority, needs_human_review=True)
+            updated = _incident(db, incident_id)
+            email = _record_email(db, updated, "sla_breach")
+            _event(db, incident_id, "sla_escalation", "staff", sla_note,
+                   previous_priority=previous_priority, priority=priority, notification_id=email.id)
+            incident = _detail(db, updated)
+        return incident, self._deliver(email), sla_note
 
     def incidents(self, *, category=None, priority=None, status=None, intent_type=None,
                   department_id=None, only_groups=False, search=None):
@@ -300,9 +382,12 @@ class Repository:
                 ).casefold()
             ]
 
-    def incident(self, incident_id, role):
+    def incident(self, incident_id, role, *, follow_merge=False):
         with self.db.transaction() as db:
-            return _detail(db, _incident(db, incident_id), role)
+            row = _incident(db, incident_id, include_superseded=follow_merge)
+            while row["superseded_by"] is not None:
+                row = _incident(db, row["superseded_by"], include_superseded=True)
+            return _detail(db, row, role)
 
     def disputed_appeals(self) -> list[DisputedAppeal]:
         with self.db.transaction() as db:
@@ -403,7 +488,7 @@ class Repository:
             WHERE i.superseded_by IS NULL AND i.locked_by_human = 0 AND i.status = 'detected'
               AND NOT EXISTS (
                   SELECT 1 FROM incident_events e WHERE e.incident_id = i.id
-                  AND e.event_type NOT IN ('import', 'import_update')
+                  AND e.event_type NOT IN ('import', 'import_update', 'notify_email')
               )
             ORDER BY a.id
         """).fetchall()
@@ -445,6 +530,7 @@ class Repository:
         return created, updated, llm_mode
 
     def action(self, incident_id: int, request: StaffActionRequest) -> IncidentDetail:
+        email = None
         with self.db.transaction(write=True) as db:
             row = _incident(db, incident_id)
             action = request.action
@@ -475,8 +561,7 @@ class Repository:
             elif action == "reopen":
                 fields = _reopen_fields(row)
             elif action == "escalate":
-                fields["priority"] = {"low": "medium", "medium": "high",
-                                      "high": "critical", "critical": "critical"}[row["priority"]]
+                fields["priority"] = NEXT_PRIORITY[row["priority"]]
                 fields["needs_human_review"] = True
             elif action == "split_appeal":
                 appeal_id = _require(request.appeal_id, "appeal_id")
@@ -518,7 +603,13 @@ class Repository:
 
             _update_incident(db, incident_id, **fields)
             _event(db, incident_id, action, request.actor_role, request.note or "", **payload)
-            return _detail(db, _incident(db, result_id))
+            updated = _incident(db, result_id)
+            if action in ("route", "escalate"):
+                email = _record_email(db, updated, action)
+            detail = _detail(db, updated)
+        if email is not None:
+            self._deliver(email)
+        return detail
 
     @staticmethod
     def _find_member(db, incident_id, appeal_id):

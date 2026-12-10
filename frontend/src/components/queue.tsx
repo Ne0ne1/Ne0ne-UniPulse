@@ -4,7 +4,7 @@ import {
   AlertTriangle, ChevronRight, CircleCheck, Clock3, Inbox, Link2, LockKeyhole, MapPin, Search, Sparkles,
 } from "lucide-react";
 import { intentLabels, percent, priorityLabels, statusLabels } from "@/lib/labels";
-import type { DepartmentIn, IncidentFilters, IncidentStatus, IncidentSummary } from "@/lib/types";
+import type { DepartmentIn, IncidentFilters, IncidentStatus, IncidentSummary, PrivacyRole } from "@/lib/types";
 
 export const quickFilters = {
   all: "Все",
@@ -31,34 +31,39 @@ export function IncidentBadges({ item }: { item: IncidentSummary }) {
   );
 }
 
-function QueueCard({ item, selected, onSelect }: {
+function QueueCard({ item, role, selected, onSelect }: {
   item: IncidentSummary;
+  role: PrivacyRole;
   selected: boolean;
   onSelect: () => void;
 }) {
-  const location = [item.building, item.room && `Ауд. ${item.room}`].filter(Boolean).join(" · ");
+  const location = role === "staff" ? [item.building, item.room && `Ауд. ${item.room}`].filter(Boolean).join(" · ") : "";
   return (
     <li>
       <button type="button" className="queue-card" aria-current={selected ? "true" : undefined} onClick={onSelect}>
-        <IncidentBadges item={item} />
-        <span className="queue-card-title">{item.title}<ChevronRight size={17} aria-hidden="true" /></span>
-        <span className="queue-meta">
+        {role !== "student" && <IncidentBadges item={item} />}
+        <span className="queue-card-title">
+          {role === "staff" ? item.title : `№${item.id} · ${item.category}`}
+          <ChevronRight size={17} aria-hidden="true" />
+        </span>
+        {role !== "student" && <span className="queue-meta">
           <span>{item.appeal_count} обр.</span>
           {location && <span><MapPin size={13} /> {location}</span>}
           {item.time_window_label && <span><Clock3 size={13} /> {item.time_window_label}</span>}
-        </span>
-        <span className="queue-department">{item.recommended_department_name}</span>
+        </span>}
+        {role === "staff" && <span className="queue-department">{item.recommended_department_name}</span>}
         <span className="queue-footer">
           <span><CircleCheck size={13} /> {statusLabels[item.status]}</span>
-          <span title="Приоритет и уверенность ИИ">{item.priority !== "critical" && <>{priorityLabels[item.priority]} · </>}{percent(item.confidence)}</span>
+          {role !== "student" && <span title="Приоритет и уверенность ИИ">{item.priority !== "critical" && <>{priorityLabels[item.priority]} · </>}{percent(item.confidence)}</span>}
         </span>
       </button>
     </li>
   );
 }
 
-export function Queue({ items, selected, total, loading, search, filters, quick, categories, departments, onSelect, onQuick, onSearch, onFilter }: {
+export function Queue({ items, role, selected, total, loading, search, filters, quick, categories, departments, onSelect, onQuick, onSearch, onFilter }: {
   items: IncidentSummary[];
+  role: PrivacyRole;
   selected: number | null;
   total: number;
   loading: boolean;
@@ -81,15 +86,15 @@ export function Queue({ items, selected, total, loading, search, filters, quick,
             {items.length === total ? total : `${items.length} / ${total}`}
           </span>
         </div>
-        <label className="search-field">
+        {role === "staff" && <label className="search-field">
           <Search size={17} aria-hidden="true" />
           <input type="search" placeholder="Поиск по названию или месту" aria-label="Поиск проблем" value={search} onChange={(event) => onSearch(event.target.value)} />
-        </label>
-        <div className="quick-filters" aria-label="Быстрые фильтры">
+        </label>}
+        {role !== "student" && <div className="quick-filters" aria-label="Быстрые фильтры">
           {Object.entries(quickFilters).map(([key, label]) => (
             <button type="button" className="filter-chip" key={key} aria-pressed={key === quick} onClick={() => onQuick(key as QuickFilter)}>{label}</button>
           ))}
-        </div>
+        </div>}
         <div className="queue-selects">
           <select aria-label="Категория" value={filters.category ?? ""} onChange={(event) => onFilter({ ...filters, category: event.target.value })}>
             <option value="">Категория</option>
@@ -99,16 +104,16 @@ export function Queue({ items, selected, total, loading, search, filters, quick,
             <option value="">Статус</option>
             {Object.entries(statusLabels).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
           </select>
-          <select aria-label="Подразделение" value={filters.department_id ?? ""} onChange={(event) => onFilter({ ...filters, department_id: event.target.value })}>
+          {role !== "student" && <select aria-label="Подразделение" value={filters.department_id ?? ""} onChange={(event) => onFilter({ ...filters, department_id: event.target.value })}>
             <option value="">Подразделение</option>
             {departments.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-          </select>
+          </select>}
         </div>
       </div>
       <div className="queue-scroll" aria-busy={loading}>
         {items.length > 0 ? (
           <ul className="queue-list">
-            {items.map((item) => <QueueCard key={item.id} item={item} selected={selected === item.id} onSelect={() => onSelect(item.id)} />)}
+            {items.map((item) => <QueueCard key={item.id} item={item} role={role} selected={selected === item.id} onSelect={() => onSelect(item.id)} />)}
           </ul>
         ) : (
           <div className="queue-empty">

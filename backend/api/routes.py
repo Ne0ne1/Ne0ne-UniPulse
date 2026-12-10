@@ -1,4 +1,4 @@
-"""Public HTTP routes for the P0 workflow."""
+"""Public HTTP routes for the UniPulse workflow."""
 
 import csv
 import io
@@ -30,6 +30,7 @@ from backend.core.schemas import (
     StaffActionRequest,
 )
 from backend.db.repository import AppealIntakeResult, DisputedAppeal, Repository, WorkflowError
+from backend.services.email_notifier import OutboxEmailOut, TriggerType
 
 router = APIRouter(prefix="/api")
 
@@ -48,6 +49,18 @@ class AppealIntakeRequest(BaseModel):
     is_anonymous: bool = False
     source: str = "ucomplex_widget"
     attachment_name: str | None = None
+
+
+class NotifyRequest(BaseModel):
+    recipient: str | None = None
+    trigger_type: TriggerType = "manual"
+    note: str | None = None
+
+
+class SlaSimulationOut(BaseModel):
+    incident: IncidentDetail
+    notification: OutboxEmailOut
+    sla_note: str
 
 
 def _csv_rows(content: bytes, required: set[str]):
@@ -169,14 +182,31 @@ def incident(
     incident_id: int,
     repo: Repo,
     role: Literal["student", "staff", "executive"] = "staff",
+    follow_merge: bool = False,
 ) -> IncidentDetail:
-    return repo.incident(incident_id, role)
+    return repo.incident(incident_id, role, follow_merge=follow_merge)
 
 
 @router.post("/incidents/{incident_id}/actions")
 def incident_action(incident_id: int, action: StaffActionRequest, repo: Repo) -> IncidentDetail:
     return repo.action(incident_id, action)
 
+
+@router.post("/incidents/{incident_id}/notify")
+def notify_incident(incident_id: int, repo: Repo, payload: NotifyRequest | None = None) -> OutboxEmailOut:
+    payload = payload or NotifyRequest()
+    return repo.notify(incident_id, payload.recipient, payload.trigger_type, payload.note)
+
+
+@router.get("/notifications/outbox")
+def notifications_outbox(repo: Repo, incident_id: int | None = None) -> list[OutboxEmailOut]:
+    return repo.outbox(incident_id)
+
+
+@router.post("/incidents/{incident_id}/sla/simulate")
+def simulate_sla(incident_id: int, repo: Repo) -> SlaSimulationOut:
+    incident, notification, sla_note = repo.simulate_sla(incident_id)
+    return SlaSimulationOut(incident=incident, notification=notification, sla_note=sla_note)
 
 @router.get("/kb/suggest")
 def suggest_kb(q: str, limit: Annotated[int, Query(ge=1)] = 2) -> list[RagSource]:

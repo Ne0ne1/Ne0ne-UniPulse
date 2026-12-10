@@ -12,7 +12,11 @@ import type {
   IncidentDetail,
   IncidentFilters,
   IncidentSummary,
+  NotifyRequest,
+  OutboxEmail,
+  PrivacyRole,
   RagSource,
+  SlaSimulation,
   StaffActionRequest,
 } from "./types";
 
@@ -70,8 +74,12 @@ export const api = {
     const search = query.size ? `?${query}` : "";
     return json<IncidentSummary[]>(`/incidents${search}`, { signal });
   },
-  incident: (id: number, signal?: AbortSignal) =>
-    json<IncidentDetail>(`/incidents/${id}?role=staff`, { signal }),
+  incident: (id: number, role: PrivacyRole, signal?: AbortSignal) =>
+    json<IncidentDetail>(`/incidents/${id}?role=${role}&follow_merge=true`, { signal }),
+  notify: (id: number, payload: NotifyRequest) =>
+    post<OutboxEmail>(`/incidents/${id}/notify`, payload),
+  outbox: (signal?: AbortSignal) => json<OutboxEmail[]>("/notifications/outbox", { signal }),
+  simulateSla: (id: number) => post<SlaSimulation>(`/incidents/${id}/sla/simulate`, {}),
   importCsv(source: ImportSource) {
     if ("demo" in source) {
       return json<ImportCsvResponse>(`/import/csv?use_demo=true&demo_set=${source.demo}`, { method: "POST" });

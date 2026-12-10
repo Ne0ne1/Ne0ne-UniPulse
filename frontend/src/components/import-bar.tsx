@@ -1,6 +1,6 @@
 "use client";
 
-import { Download, FileUp, FlaskConical, RotateCcw, Upload, X } from "lucide-react";
+import { Download, FileUp, FlaskConical, Mail, RotateCcw, Upload, X } from "lucide-react";
 import { useRef, useState } from "react";
 import type { ImportSource } from "@/lib/api";
 
@@ -51,17 +51,19 @@ function CsvDrop({ label, file, disabled, onChange, optional = false }: {
   );
 }
 
-export function ImportBar({ busy, onImport, onReset, onExport }: {
+export function ImportBar({ busy, onImport, onReset, onExport, emailCount, onOutbox }: {
   busy: boolean;
   onImport: (source: ImportSource) => Promise<boolean>;
   onReset: () => void;
   onExport: (format: "csv" | "json") => void;
+  emailCount: number | undefined;
+  onOutbox: () => void;
 }) {
   const [appeals, setAppeals] = useState<File>();
   const [departments, setDepartments] = useState<File>();
 
   return (
-    <section className="toolbar rounded-2xl border bg-white" aria-label="Импорт и экспорт">
+    <section className="toolbar rounded-2xl border bg-white" aria-label="Инструменты рабочего места">
       <div className="toolbar-group toolbar-files">
         <CsvDrop label="Обращения CSV" file={appeals} onChange={setAppeals} disabled={busy} />
         <CsvDrop label="Подразделения CSV" optional file={departments} onChange={setDepartments} disabled={busy} />
@@ -80,6 +82,9 @@ export function ImportBar({ busy, onImport, onReset, onExport }: {
       <div className="toolbar-group toolbar-export">
         <button type="button" className="button" disabled={busy} onClick={() => onExport("csv")}><Download size={15} /> Экспорт CSV</button>
         <button type="button" className="button" disabled={busy} onClick={() => onExport("json")}>Экспорт JSON</button>
+        <button type="button" className="button" onClick={onOutbox}>
+          <Mail size={16} /> Журнал Email <span className="queue-count">{emailCount ?? "—"}</span>
+        </button>
       </div>
     </section>
   );

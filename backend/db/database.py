@@ -75,6 +75,19 @@ CREATE TABLE IF NOT EXISTS incident_events (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS incident_event_history ON incident_events(incident_id);
+CREATE TABLE IF NOT EXISTS notifications_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL REFERENCES incidents(id),
+    channel TEXT NOT NULL DEFAULT 'email',
+    recipient TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error_message TEXT,
+    trigger_type TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS notifications_outbox_incident ON notifications_outbox(incident_id, id);
 CREATE TABLE IF NOT EXISTS kb_docs (
     doc_id TEXT PRIMARY KEY, data TEXT NOT NULL
 );

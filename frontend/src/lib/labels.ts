@@ -54,6 +54,8 @@ export const eventLabels: Record<string, string> = {
   status_change: "Статус изменён",
   reopen: "Открыто повторно",
   escalate: "Приоритет повышен",
+  notify_email: "Создано Email-уведомление",
+  sla_escalation: "Эскалация по SLA",
   clarification: "Получено уточнение",
   clarify: "Получено уточнение",
   clarification_split: "Выделено после уточнения",

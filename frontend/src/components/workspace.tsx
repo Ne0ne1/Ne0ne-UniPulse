@@ -7,7 +7,11 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errorMessage, type ImportSource, type IncidentAction } from "@/lib/api";
 import { modeLabels } from "@/lib/labels";
-import type { AnalyticsSummary, DepartmentIn, DisputedAppeal, Health, IncidentDetail, IncidentFilters, IncidentSummary } from "@/lib/types";
+import type {
+  AnalyticsSummary, DepartmentIn, DisputedAppeal, Health, IncidentDetail, IncidentFilters,
+  IncidentSummary, NotifyRequest, OutboxEmail, PrivacyRole,
+} from "@/lib/types";
+import { emailStatuses, OutboxDialog } from "./email-dialogs";
 import { ImportBar } from "./import-bar";
 import { IncidentCard } from "./incident-card";
 import { Modal } from "./modal";
@@ -24,6 +28,13 @@ type Notice = {
   message: string;
   error?: boolean;
   incidentId?: number;
+  emailId?: number;
+};
+
+const privacyRoles: Record<PrivacyRole, string> = {
+  staff: "Сотрудник",
+  executive: "Руководство",
+  student: "Студент",
 };
 
 const metrics = [
@@ -54,8 +65,9 @@ const actionMessages: Record<IncidentAction["action"], string> = {
   escalate: "Эскалация зарегистрирована.",
 };
 
-export function Workspace() {
+export function Workspace({ initialIncidentId }: { initialIncidentId: number | null }) {
   const [view, setView] = useState<"staff" | "ucomplex">("staff");
+  const [role, setRole] = useState<PrivacyRole>("staff");
   const [disputed, setDisputed] = useState<DisputedAppeal[]>();
   const [disputedError, setDisputedError] = useState("");
   const [demoBusy, setDemoBusy] = useState(false);
@@ -70,13 +82,16 @@ export function Workspace() {
   const [searchQuery, setSearchQuery] = useState("");
   const [filtered, setFiltered] = useState<{ key: string; items: IncidentSummary[] }>();
   const [filterError, setFilterError] = useState<{ key: string; message: string }>();
-  const [selection, setSelection] = useState<number | null>(null);
-  const [detail, setDetail] = useState<IncidentDetail | null>(null);
-  const [detailError, setDetailError] = useState<{ id: number; message: string }>();
+  const [selection, setSelection] = useState<number | null>(initialIncidentId);
+  const [detail, setDetail] = useState<{ id: number; role: PrivacyRole; data: IncidentDetail } | null>(null);
+  const [detailError, setDetailError] = useState<{ id: number; role: PrivacyRole; message: string }>();
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
   const [resetOpen, setResetOpen] = useState(false);
+  const [outbox, setOutbox] = useState<OutboxEmail[]>();
+  const [outboxError, setOutboxError] = useState("");
+  const [outboxDialog, setOutboxDialog] = useState<{ emailId?: number }>();
   const operation = useRef(false);
 
   const query = useMemo(() => ({ ...filters, ...quickQueries[quick], search: searchQuery }), [filters, quick, searchQuery]);
@@ -89,8 +104,8 @@ export function Workspace() {
   const queue = hasServerFilters ? (filtered?.key === queryKey ? filtered.items : []) : allIncidents;
   const items = quick === "disputed" ? queue.filter((item) => item.has_disputed_links) : queue;
   const selectedId = selection ?? items[0]?.id ?? null;
-  const selectedDetail = detail?.id === selectedId ? detail : null;
-  const selectedError = detailError?.id === selectedId ? detailError.message : "";
+  const selectedDetail = detail?.id === selectedId && detail.role === role ? detail.data : null;
+  const selectedError = detailError?.id === selectedId && detailError.role === role ? detailError.message : "";
   const pendingCount = disputed?.length ?? 0;
 
   useEffect(() => {
@@ -145,6 +160,23 @@ export function Workspace() {
   }, [revision]);
 
   useEffect(() => {
+    if (role !== "staff" || view !== "staff") return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.outbox(signal).then(
+      (emails) => {
+        if (signal.aborted) return;
+        setOutbox(emails);
+        setOutboxError("");
+      },
+      (error: unknown) => {
+        if (!signal.aborted) setOutboxError(errorMessage(error));
+      },
+    );
+    return () => controller.abort();
+  }, [revision, role, view, outboxDialog]);
+
+  useEffect(() => {
     if (!hasServerFilters) return;
     const controller = new AbortController();
     const { signal } = controller;
@@ -166,18 +198,18 @@ export function Workspace() {
     const controller = new AbortController();
     const { signal } = controller;
 
-    void api.incident(selectedId, signal).then(
+    void api.incident(selectedId, role, signal).then(
       (data) => {
         if (signal.aborted) return;
-        setDetail(data);
+        setDetail({ id: selectedId, role, data });
         setDetailError(undefined);
       },
       (error: unknown) => {
-        if (!signal.aborted) setDetailError({ id: selectedId, message: errorMessage(error) });
+        if (!signal.aborted) setDetailError({ id: selectedId, role, message: errorMessage(error) });
       },
     );
     return () => controller.abort();
-  }, [selectedId, revision]);
+  }, [selectedId, role, revision]);
 
   function refresh() {
     setRevision((value) => value + 1);
@@ -186,7 +218,8 @@ export function Workspace() {
   function openIncident(id: number, currentDetail?: IncidentDetail) {
     setView("staff");
     setSelection(id);
-    if (currentDetail) setDetail(currentDetail);
+    if (currentDetail && role === "staff") setDetail({ id, role, data: currentDetail });
+    setOutboxDialog(undefined);
     setFilters({});
     setQuick("all");
     setSearch("");
@@ -195,6 +228,18 @@ export function Workspace() {
     setActionError("");
     setDetailError(undefined);
     window.scrollTo(0, 0);
+  }
+
+  function switchRole(nextRole: PrivacyRole) {
+    if (nextRole === role) return;
+    setRole(nextRole);
+    setSelection(selectedId);
+    setNotice(null);
+    setActionError("");
+    setSearch("");
+    setSearchQuery("");
+    setFilters({});
+    setQuick("all");
   }
 
   async function perform(label: string, operationFn: () => Promise<Notice>): Promise<boolean> {
@@ -231,6 +276,7 @@ export function Workspace() {
       setDetail(null);
       setOverview(null);
       setFiltered(undefined);
+      setOutbox([]);
       setFilters({});
       setQuick("all");
       setSearch("");
@@ -241,14 +287,14 @@ export function Workspace() {
   }
 
   function staffAction(action: IncidentAction) {
-    if (!selectedDetail) return Promise.resolve(false);
+    if (role !== "staff" || !selectedDetail) return Promise.resolve(false);
     setActionError("");
     return perform("Обновляем карточку…", async () => {
       const updated = await api.action(selectedDetail.id, action).catch((error: unknown) => {
         setActionError(errorMessage(error));
         throw error;
       });
-      setDetail(updated);
+      setDetail({ id: updated.id, role, data: updated });
       setSelection(updated.id);
       setDetailError(undefined);
       refresh();
@@ -258,9 +304,10 @@ export function Workspace() {
   }
 
   function staffClarify(appealId: number, text: string) {
+    if (role !== "staff") return Promise.resolve(false);
     return perform("Пересчитываем связи…", async () => {
       const result = await api.clarify(appealId, { clarification_text: text, source: "staff_edit" });
-      setDetail(result.updated_incident);
+      setDetail({ id: result.updated_incident.id, role, data: result.updated_incident });
       setSelection(result.updated_incident.id);
       setDetailError(undefined);
       setDisputed((items) => items?.filter((item) => item.appeal_id !== appealId ||
@@ -268,6 +315,33 @@ export function Workspace() {
       refresh();
       document.getElementById("incident-title")?.scrollIntoView({ block: "start" });
       return { message: result.explanation, incidentId: result.created_incident?.id };
+    });
+  }
+
+  function recordEmail(email: OutboxEmail) {
+    setOutbox((items) => items ? [email, ...items.filter(({ id }) => id !== email.id)] : items);
+    refresh();
+    return { emailId: email.id, error: email.status === "failed" };
+  }
+
+  function notify(payload: NotifyRequest) {
+    if (role !== "staff" || !selectedDetail) return Promise.resolve(false);
+    setActionError("");
+    return perform("Регистрируем уведомление…", async () => {
+      const email = await api.notify(selectedDetail.id, payload).catch((error: unknown) => {
+        setActionError(errorMessage(error));
+        throw error;
+      });
+      return { ...recordEmail(email), message: `${emailStatuses[email.status].label}. Письмо доступно в журнале.` };
+    });
+  }
+
+  function simulateSla() {
+    if (role !== "staff" || !selectedDetail || selectedId === null) return;
+    void perform("Моделируем нарушение SLA…", async () => {
+      const { incident, notification, sla_note } = await api.simulateSla(selectedDetail.id);
+      setDetail({ id: selectedId, role, data: incident });
+      return { ...recordEmail(notification), message: `${sla_note} ${emailStatuses[notification.status].label}.` };
     });
   }
 
@@ -307,14 +381,30 @@ export function Workspace() {
       {view === "ucomplex" ? (
         <UComplexDemo disputed={disputed} disputedError={disputedError} selfServed={selfServed}
           onSelfServed={() => setSelfServed((value) => value + 1)}
-          onBusyChange={setDemoBusy} onRefresh={refresh} onOpenIncident={openIncident} />
+          onBusyChange={setDemoBusy} onRefresh={refresh} onOpenIncident={(id, currentDetail) => {
+            setRole("staff");
+            openIncident(id, currentDetail);
+          }} />
       ) : <main className="frame main-content">
         <div className="workspace-title">
-          <h1>Рабочее место сотрудника</h1>
-          <p>Разбор обращений и маршрутизация проблем университета</p>
+          <div>
+            <h1>Рабочее место сотрудника</h1>
+            <p>Разбор обращений и маршрутизация проблем университета</p>
+          </div>
+          <div className="privacy-switch" role="group" aria-label="Роль просмотра">
+            {(Object.keys(privacyRoles) as PrivacyRole[]).map((value) => (
+              <button type="button" key={value} aria-pressed={role === value} disabled={Boolean(busy)} onClick={() => switchRole(value)}>
+                {privacyRoles[value]}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <ImportBar busy={Boolean(busy)} onImport={importCsv} onReset={() => setResetOpen(true)} onExport={(format) => void exportFile(format)} />
+        {role === "staff" && (
+          <ImportBar busy={Boolean(busy)} onImport={importCsv} onReset={() => setResetOpen(true)}
+            onExport={(format) => void exportFile(format)} emailCount={outbox?.length}
+            onOutbox={() => setOutboxDialog({})} />
+        )}
 
         {pageError && (
           <div className="error-bar" role="alert">
@@ -323,19 +413,22 @@ export function Workspace() {
           </div>
         )}
 
-        <ul className="metrics grid gap-3" aria-label="Сводка стенда">
+        {role !== "student" && <ul className="metrics grid gap-3" aria-label="Сводка стенда">
           {metrics.map(({ key, label, icon: Icon }) => (
             <li className={`metric metric-${key}`} key={key}>
               <span className="metric-icon"><Icon size={20} aria-hidden="true" /></span>
-              <div><span className="metric-label">{label}</span><strong>{overview?.summary[key] ?? "—"}</strong></div>
+              <div><span className="metric-label">{label}</span><strong>{overview
+                ? (key === "safety_critical_incidents" ? overview.summary.by_priority.critical ?? 0 : overview.summary[key])
+                : "—"}</strong></div>
             </li>
           ))}
-        </ul>
+        </ul>}
 
         <div className="workspace-grid grid items-start gap-4">
           <Queue
             items={items}
-            selected={selectedId}
+            role={role}
+            selected={selectedDetail?.id ?? selectedId}
             total={allIncidents.length}
             loading={(!overview && !overviewError) || filterLoading}
             search={search}
@@ -350,14 +443,17 @@ export function Workspace() {
           />
           {selectedDetail ? (
             <IncidentCard
-              key={selectedDetail.id}
+              key={`${selectedDetail.id}:${role}`}
               detail={selectedDetail}
+              role={role}
               departments={overview?.departments ?? []}
               incidents={allIncidents}
               busy={Boolean(busy)}
               actionError={actionError}
               onAction={staffAction}
               onClarify={staffClarify}
+              onNotify={notify}
+              onSla={simulateSla}
             />
           ) : (
             <section className="panel detail-placeholder" aria-labelledby="placeholder-title">
@@ -382,8 +478,18 @@ export function Workspace() {
               Открыть новую проблему <ArrowRight size={15} />
             </button>
           )}
+          {role === "staff" && notice?.emailId !== undefined && (
+            <button type="button" className="text-button" onClick={() => setOutboxDialog({ emailId: notice.emailId })}>
+              Открыть журнал <ArrowRight size={15} />
+            </button>
+          )}
           {!busy && <button type="button" className="icon-button" aria-label="Закрыть уведомление" onClick={() => setNotice(null)}><X size={16} /></button>}
         </div>
+      )}
+
+      {view === "staff" && role === "staff" && outboxDialog && (
+        <OutboxDialog emails={outbox} initialEmailId={outboxDialog.emailId} error={outboxError}
+          onRetry={refresh} onClose={() => setOutboxDialog(undefined)} onOpenIncident={openIncident} />
       )}
 
       {resetOpen && (

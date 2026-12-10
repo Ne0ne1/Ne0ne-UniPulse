@@ -11,12 +11,15 @@ from fastapi.testclient import TestClient
 from backend.core import pipeline
 from backend.core.llm_gateway import get_gateway_config
 from backend.main import ROOT, create_app
+from backend.services import email_notifier
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(get_gateway_config(), "provider", "local_fallback")
     monkeypatch.setenv("UNIPULSE_USE_FASTEMBED", "0")
+    for name in ("SMTP_USER", "SMTP_PASS", "NOTIFY_TEST_EMAIL"):
+        monkeypatch.setenv(name, "")
     path = tmp_path / "p0.db"
     with TestClient(create_app(database_path=path)) as test_client:
         yield test_client
@@ -103,6 +106,9 @@ def test_incremental_import_respects_manual_actions(client):
     action(client, incident_id, "status_change", status="resolved")
     assert action(client, incident_id, "reopen")["reopen_count"] == 1
     assert action(client, incident_id, "escalate")["priority"] == "high"
+    outbox = client.get("/api/notifications/outbox", params={"incident_id": incident_id}).json()
+    assert [email["trigger_type"] for email in outbox] == ["escalate", "route"]
+    assert all(email["status"] == "outbox_demo" for email in outbox)
 
     appeal_id = group["appeals"][0]["id"]
     split = action(client, incident_id, "split_appeal", appeal_id=appeal_id)
@@ -112,6 +118,8 @@ def test_incremental_import_respects_manual_actions(client):
     merged = action(client, split_id, "merge_into", target_incident_id=incident_id)
     assert merged["appeal_count"] == 2 and merged["locked_by_human"]
     assert sum(node["type"] == "appeal" for node in merged["graph"]["nodes"]) == 2
+    response = client.get(f"/api/incidents/{split_id}", params={"role": "student", "follow_merge": True})
+    assert response.json()["id"] == incident_id and response.json()["appeals"] == []
     assert action(client, incident_id, "split_appeal", appeal_id=appeal_id)["appeal_count"] == 1
 
 
@@ -264,3 +272,131 @@ def test_import_rolls_back_if_core_fails(client, monkeypatch):
 
     response = client.post("/api/import/csv", files={"appeals_file": ("appeals.csv", content)})
     assert response.status_code == 200 and response.json()["imported"] == 1
+
+
+def test_notification_privacy_and_outbox_reset(client, monkeypatch):
+    def unexpected_smtp(*args, **kwargs):
+        pytest.fail("Offline outbox attempted to use SMTP")
+
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP", unexpected_smtp)
+    name = "Пётр Секретов"
+    address = "private@example.org"
+    phone = "+7 (999) 555-23-44"
+    secret = "Закрытое свидетельство"
+    note = "Заметка о приватной беседе"
+    complaint = f"Жалоба на преподавателя, вымогает взятку. {secret}: {name}, {address}, {phone}."
+    raw = f"{secret}: {name}, {address}, {phone}."
+    upload(client, [
+        ["secret-1", "2026-12-10 09:00", complaint, name, address, True],
+        ["secret-2", "2026-12-10 10:00", raw, name, phone, False],
+    ])
+    incidents = client.get("/api/incidents").json()
+    assert len(incidents) == 2 and any(item["is_sensitive_conflict"] for item in incidents)
+    emails = []
+    for incident in incidents:
+        incident_id = incident["id"]
+        response = client.post(f"/api/incidents/{incident_id}/notify", json={
+            "recipient": "office@example.org", "note": f"{note}: {raw}",
+        })
+        assert response.status_code == 200, response.text
+        email = response.json()
+        emails.append(email)
+        assert email["status"] == "outbox_demo"
+        assert email["recipient"] == "office@example.org"
+        assert email["trigger_type"] == "manual"
+        assert f"http://localhost:3000/?incident={incident_id}" in email["body"]
+        assert f"#{incident_id}" in email["subject"]
+        rendered = " ".join(email[field] for field in ("incident_title", "subject", "body"))
+        for value in (name, address, phone, secret, note, complaint, raw):
+            assert value not in rendered
+        if incident["is_sensitive_conflict"]:
+            assert "Чувствительное обращение (категория «Конфликт интересов»)" in email["subject"]
+            executive = detail(client, incident_id, "executive")
+            assert secret not in str(executive) and name not in str(executive)
+        event = detail(client, incident_id)["events"][-1]
+        assert event["event_type"] == "notify_email"
+        assert event["payload"]["notification_id"] == email["id"]
+        assert client.get("/api/notifications/outbox", params={"incident_id": incident_id}).json() == [email]
+
+    assert client.get("/api/notifications/outbox").json() == emails[::-1]
+    invalid = client.post(f"/api/incidents/{incidents[0]['id']}/notify", json={"recipient": "not-an-email"})
+    assert invalid.status_code == 422 and invalid.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert client.post("/api/incidents/9999/notify").status_code == 404
+    assert client.post("/api/demo/reset").status_code == 200
+    assert client.get("/api/notifications/outbox").json() == []
+    assert client.get("/api/departments").json()
+
+
+def test_simulate_sla_updates_priority_audit_and_outbox(client, monkeypatch):
+    monkeypatch.setenv("NOTIFY_TEST_EMAIL", "alerts@example.org")
+    upload(client, [["network-1", "2026-12-10 09:00", "В аудитории 305 пропал интернет.",
+                     "Главный корпус", "305", False]])
+    incident = client.get("/api/incidents").json()[0]
+    incident_id = incident["id"]
+    assert incident["priority"] == "low"
+    for before, after in (("low", "medium"), ("medium", "high"), ("high", "critical"), ("critical", "critical")):
+        response = client.post(f"/api/incidents/{incident_id}/sla/simulate")
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["sla_note"]
+        updated = result["incident"]
+        assert updated["priority"] == after and updated["needs_human_review"]
+        email = result["notification"]
+        escalation = updated["events"][-1]
+        assert escalation["event_type"] == "sla_escalation"
+        assert escalation["payload"] == {
+            "previous_priority": before, "priority": after, "notification_id": email["id"],
+        }
+        assert email["trigger_type"] == "sla_breach" and email["recipient"] == "alerts@example.org"
+        assert "помещение 305" in email["body"] and "Главный корпус" in email["body"]
+        assert "В аудитории 305 пропал интернет." not in email["body"]
+        assert client.get("/api/notifications/outbox").json()[0] == email
+        assert client.get("/api/incidents").json()[0]["priority"] == after
+    assert client.get("/api/analytics/summary").json()["by_priority"] == {"critical": 1}
+    assert client.post("/api/incidents/9999/sla/simulate").status_code == 404
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_smtp_delivery_is_logged_even_on_failure(client, monkeypatch, fails):
+    calls = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            calls.append((host, port, timeout))
+
+        def starttls(self, *, context):
+            assert context.check_hostname
+            calls.append("starttls")
+
+        def login(self, user, password):
+            assert (user, password) == ("sender@example.org", "test-password")
+            calls.append("login")
+
+        def send_message(self, message):
+            calls.append("send")
+            assert message["To"] == "configured@example.org"
+            assert message["From"] == "official@example.org"
+            assert "Служебное уведомление" in message.get_content()
+            if fails:
+                raise OSError("private diagnostic and test-password")
+
+        def quit(self):
+            calls.append("quit")
+
+    for name, value in {
+        "SMTP_HOST": "smtp.example.org", "SMTP_PORT": "2525", "SMTP_USER": "sender@example.org",
+        "SMTP_PASS": "test-password", "SMTP_FROM": "official@example.org",
+        "NOTIFY_TEST_EMAIL": "configured@example.org",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(email_notifier.smtplib, "SMTP", FakeSMTP)
+    client.post("/api/import/csv?use_demo=true&demo_set=5")
+    incident_id = client.get("/api/incidents").json()[0]["id"]
+    response = client.post(f"/api/incidents/{incident_id}/notify")
+    assert response.status_code == 200, response.text
+    email = response.json()
+    assert email["status"] == ("failed" if fails else "sent_smtp")
+    assert bool(email["error_message"]) == fails
+    assert "test-password" not in str(email)
+    assert calls == [("smtp.example.org", 2525, 8), "starttls", "login", "send", "quit"]
+    assert client.get("/api/notifications/outbox").json() == [email]

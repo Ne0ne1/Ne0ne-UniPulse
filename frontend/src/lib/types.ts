@@ -2,6 +2,7 @@ export type IntentType = "incident" | "faq" | "process_delay" | "suggestion";
 export type PriorityLevel = "critical" | "high" | "medium" | "low";
 export type IncidentStatus = "detected" | "routed" | "accepted" | "in_progress" | "verification" | "resolved" | "reopened";
 export type ActorRole = "student" | "staff" | "executive" | "system";
+export type PrivacyRole = Exclude<ActorRole, "system">;
 export type StaffActionType = "confirm" | "split_appeal" | "merge_into" | "route" | "status_change" | "reopen" | "escalate";
 export type LLMMode = "gemini" | "ollama" | "openai_compat" | "local_fallback";
 
@@ -162,6 +163,30 @@ export interface IncidentDetail extends IncidentSummary {
   role_notice: string | null;
 }
 
+export interface NotifyRequest {
+  recipient?: string;
+  note?: string;
+}
+
+export interface OutboxEmail {
+  id: number;
+  incident_id: number;
+  incident_title: string;
+  channel: "email";
+  recipient: string;
+  subject: string;
+  body: string;
+  status: "sent_smtp" | "outbox_demo" | "failed";
+  error_message: string | null;
+  trigger_type: "manual" | "route" | "escalate" | "sla_breach";
+  created_at: string;
+}
+
+export interface SlaSimulation {
+  incident: IncidentDetail;
+  notification: OutboxEmail;
+  sla_note: string;
+}
 export interface ImportCsvResponse {
   imported: number;
   skipped_duplicates: number;

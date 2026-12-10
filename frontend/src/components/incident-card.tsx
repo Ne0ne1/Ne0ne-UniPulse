@@ -2,16 +2,17 @@
 
 import {
   ArrowUpCircle, BadgeCheck, BookOpen, ChevronDown, CircleHelp, FileText, GitMerge,
-  GitPullRequest, History, ListChecks, LockKeyhole, Send, Sparkles,
+  GitPullRequest, History, ListChecks, LockKeyhole, Mail, Send, Sparkles, Timer,
 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import type { IncidentAction } from "@/lib/api";
-import { dateLabel, eventLabels, percent, roleLabels, sourceLabels, statusLabels } from "@/lib/labels";
-import type { AppealDetail, DepartmentIn, IncidentDetail, IncidentStatus, IncidentSummary } from "@/lib/types";
+import { dateLabel, eventLabels, percent, priorityLabels, roleLabels, sourceLabels, statusLabels } from "@/lib/labels";
+import type { AppealDetail, DepartmentIn, IncidentDetail, IncidentStatus, IncidentSummary, NotifyRequest, PrivacyRole } from "@/lib/types";
 import { ClarificationForm } from "./clarification-form";
 import { EvidenceGraph } from "./evidence-graph";
 import { IncidentBadges } from "./queue";
 import { Modal } from "./modal";
+import { NotifyDialog } from "./email-dialogs";
 
 type ChoiceAction = "route" | "merge_into" | "status_change";
 
@@ -78,9 +79,10 @@ function ActionDialog({ action, detail, departments, incidents, busy, actionErro
   );
 }
 
-function AppealCard({ appeal, active, canSplit, busy, onSplit, onClarify }: {
+function AppealCard({ appeal, active, canEdit, canSplit, busy, onSplit, onClarify }: {
   appeal: AppealDetail;
   active: boolean;
+  canEdit: boolean;
   canSplit: boolean;
   busy: boolean;
   onSplit: () => void;
@@ -98,19 +100,19 @@ function AppealCard({ appeal, active, canSplit, busy, onSplit, onClarify }: {
         {appeal.is_anonymous && <span className="badge neutral">Анонимно</span>}
       </header>
       <p className="appeal-text">{original ? appeal.text : appeal.redacted_text}</p>
-      {appeal.pii_detected.length > 0 && (
+      {canEdit && appeal.pii_detected.length > 0 && (
         <button type="button" className="text-button" aria-pressed={original} onClick={() => setOriginal(!original)}>{original ? "Скрыть оригинал" : "Показать оригинал"}</button>
       )}
       <div className="appeal-link">
         {appeal.link_reason && <p>{appeal.link_reason}</p>}
         {appeal.similarity_score !== null && <span className="badge neutral">Сходство {percent(appeal.similarity_score)}</span>}
       </div>
-      {appeal.is_disputed && (
+      {appeal.is_disputed && (canEdit || appeal.disputed_reason || appeal.clarification_question) && (
         <div className="disputed-box">
           <div className="disputed-title"><CircleHelp size={17} /> Почему связь спорная</div>
           {appeal.disputed_reason && <p>{appeal.disputed_reason}</p>}
           {appeal.clarification_question && <p><strong>Вопрос для уточнения</strong><br />{appeal.clarification_question}</p>}
-          <ClarificationForm label="Ответить на уточнение вживую" busy={busy} onSubmit={onClarify} />
+          {canEdit && <ClarificationForm label="Ответить на уточнение вживую" busy={busy} onSubmit={onClarify} />}
         </div>
       )}
       {appeal.clarification_answer && <p><strong>Уточнение</strong><br />{appeal.clarification_answer}</p>}
@@ -121,16 +123,21 @@ function AppealCard({ appeal, active, canSplit, busy, onSplit, onClarify }: {
   );
 }
 
-export function IncidentCard({ detail, departments, incidents, busy, actionError, onAction, onClarify }: {
+export function IncidentCard({
+  detail, role, departments, incidents, busy, actionError, onAction, onClarify, onNotify, onSla,
+}: {
   detail: IncidentDetail;
+  role: PrivacyRole;
   departments: DepartmentIn[];
   incidents: IncidentSummary[];
   busy: boolean;
   actionError?: string;
   onAction: (action: IncidentAction) => Promise<boolean>;
   onClarify: (appealId: number, text: string) => Promise<boolean>;
+  onNotify: (payload: NotifyRequest) => Promise<boolean>;
+  onSla: () => void;
 }) {
-  const [dialog, setDialog] = useState<ChoiceAction | null>(null);
+  const [dialog, setDialog] = useState<ChoiceAction | "notify" | null>(null);
   const [activeAppeal, setActiveAppeal] = useState<number | null>(null);
 
   function showAppeal(id: number) {
@@ -144,29 +151,37 @@ export function IncidentCard({ detail, departments, incidents, busy, actionError
   }
 
   const confirmed = detail.locked_by_human && !detail.is_hypothesis;
+  const canEdit = role === "staff";
 
   return (
     <article className="panel detail-panel" aria-labelledby="incident-title">
+      {detail.role_notice && <p className="email-privacy role-notice"><LockKeyhole size={17} /> {detail.role_notice}</p>}
       <header className="incident-header">
         <div className="incident-meta">
-          <span>Проблема №{detail.id} <span aria-hidden="true">·</span> {detail.category}</span>
+          <span>Проблема №{detail.id}{detail.category && <> <span aria-hidden="true">·</span> {detail.category}</>}</span>
           <span className="status-label"><span /> {statusLabels[detail.status]}</span>
         </div>
         <h2 id="incident-title">{detail.title}</h2>
-        <IncidentBadges item={detail} />
+        {role !== "student" && <div className="incident-badges">
+          <IncidentBadges item={detail} />
+          {detail.priority !== "critical" && <span className="badge neutral">Приоритет · {priorityLabels[detail.priority]}</span>}
+        </div>}
         {detail.summary && <p className="incident-summary">{detail.summary}</p>}
       </header>
+      {role !== "student" && <>
       {detail.is_hypothesis && (
         <div className="hypothesis-banner"><Sparkles size={17} /> Причина и объединение являются гипотезой ИИ до подтверждения сотрудником.</div>
       )}
       {confirmed && <div className="confirmed-banner"><LockKeyhole size={16} /> Проблема подтверждена сотрудником.</div>}
-      <div className="incident-actions" aria-label="Действия с проблемой">
+      {canEdit && <div className="incident-actions" aria-label="Действия с проблемой">
         {!confirmed && <button type="button" className="button primary" disabled={busy} onClick={() => void onAction({ action: "confirm" })}><BadgeCheck size={17} /> Подтвердить</button>}
         <button type="button" className="button" disabled={busy} onClick={() => setDialog("route")}><Send size={15} /> Маршрутизировать</button>
         <button type="button" className="button" disabled={busy} onClick={() => setDialog("merge_into")}><GitMerge size={16} /> Объединить с…</button>
         <button type="button" className="button" disabled={busy} onClick={() => void onAction({ action: "escalate" })}><ArrowUpCircle size={16} /> Эскалировать</button>
         <button type="button" className="button" disabled={busy} onClick={() => setDialog("status_change")}>Статус <ChevronDown size={15} /></button>
-      </div>
+        <button type="button" className="button" disabled={busy} onClick={() => setDialog("notify")}><Mail size={16} /> Уведомить (Email)</button>
+        <button type="button" className="button" disabled={busy} onClick={onSla}><Timer size={16} /> Симуляция SLA</button>
+      </div>}
       <EvidenceGraph detail={detail} activeAppeal={activeAppeal} onAppeal={showAppeal} />
 
       <section className="detail-section" aria-labelledby="appeals-title">
@@ -177,7 +192,8 @@ export function IncidentCard({ detail, departments, incidents, busy, actionError
               key={appeal.id}
               appeal={appeal}
               active={appeal.id === activeAppeal}
-              canSplit={detail.appeal_count >= 2}
+              canEdit={canEdit}
+              canSplit={canEdit && detail.appeal_count >= 2}
               busy={busy}
               onSplit={() => void onAction({ action: "split_appeal", appeal_id: appeal.id })}
               onClarify={(text) => onClarify(appeal.id, text)}
@@ -209,7 +225,7 @@ export function IncidentCard({ detail, departments, incidents, busy, actionError
         ) : <p className="muted">Источники не найдены.</p>}
       </section>
 
-      <details className="detail-section audit">
+      {canEdit && <details className="detail-section audit">
         <summary><History size={19} /> История действий <span className="queue-count">{detail.events.length}</span><ChevronDown size={16} className="audit-chevron" /></summary>
         {detail.events.length ? (
           <ol className="audit-list">
@@ -222,9 +238,19 @@ export function IncidentCard({ detail, departments, incidents, busy, actionError
             ))}
           </ol>
         ) : <p className="muted">Действий пока нет.</p>}
-      </details>
+      </details>}
+      </>}
 
-      {dialog && (
+      {canEdit && dialog === "notify" && (
+        <NotifyDialog
+          recipient={departments.find(({ id }) => id === detail.recommended_department_id)?.escalation_contact}
+          busy={busy}
+          error={actionError ?? ""}
+          onSubmit={onNotify}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {canEdit && dialog && dialog !== "notify" && (
         <ActionDialog key={dialog} action={dialog} detail={detail} departments={departments} incidents={incidents} busy={busy} actionError={actionError} onClose={() => setDialog(null)} onAction={onAction} />
       )}
     </article>

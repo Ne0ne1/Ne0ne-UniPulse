@@ -2,74 +2,68 @@
 
 > Overwritten in place for every new task. Never duplicate into `TASK_01.md`, `TASK_02.md`, etc.
 
-- **Task ID:** T03 (P1.1 Originality: Live `#002` Clarification + Demo UComplex Embedded Widget)
+- **Task ID:** T04 (P1.2: Official Email SMTP+Outbox + Accelerated SLA Escalation + 3-Role Privacy Switch)
 - **Recommended Reasoning Effort:** `medium`
 - **Status:** `READY_FOR_CODEX`
 
 ## Objective
-Implement the P1.1 killer demo flow for **UniPulse ЧГУ**:
-1. **Live `#002` Clarification** both inside the Staff Workspace (`IncidentCard`) and inside the **Demo UComplex** student portal widget — calling `POST /api/appeals/{id}/clarify` and updating the Evidence Graph, counts, rationale, and split incident live.
-2. **Demo UComplex Embedded Widget** (switched from the top brand header alongside `Рабочее место сотрудника`) featuring realistic ЧГУ student portal context, live disputed-appeal clarification prompt, multimodal appeal intake (**text + voice Web Speech API with safe offline fallback + photo attachment preview**), and **2 live RAG self-service chips** backed by FastAPI.
+Implement P1.2 governance & institutional notification features for **UniPulse ЧГУ**:
+1. **Official Email Notifications (SMTP + Outbox Preview, NO Telegram):** Depersonalized official email alerts sent via SMTP when configured (`SMTP_HOST/PORT/USER/PASS/FROM`, `NOTIFY_TEST_EMAIL`) and ALWAYS persisted to SQLite `notifications_outbox` (`sent_smtp` or `outbox_demo` offline fallback).
+2. **Accelerated SLA Escalation Simulation:** 1-click SLA breach simulation on an incident that escalates priority, records `sla_escalation` in audit history, and dispatches an escalation email into the Outbox.
+3. **3-Role Privacy Switch (`Студент` | `Сотрудник` | `Руководство`):** Wired to existing `GET /api/incidents/{id}?role=student|staff|executive`, clearly demonstrating privacy-by-design (e.g., hiding anonymous/sensitive conflict texts from `Руководство`, hiding other users' appeals from `Студент`).
 
 ## Allowed Scope (Files / Folders Codex May Touch)
-- `backend/api/routes.py`
+- `backend/services/email_notifier.py` (create `backend/services/__init__.py` + `email_notifier.py`)
+- `backend/db/database.py`
 - `backend/db/repository.py`
+- `backend/api/routes.py`
 - `backend/tests/test_api_p0.py`
 - `frontend/**`
 - **DO NOT touch** `backend/core/**`, `data/**`, `STATE.md`, `AGENTS.md`, or `.gitignore`.
 - **ZERO extra `.md` files:** Never create any new `.md` file anywhere in the repository.
 
-## Backend Additions (Minimal & Strictly Typed)
-Add 3 lightweight endpoints in `backend/api/routes.py` (+ helper in `backend/db/repository.py` + pytest coverage in `backend/tests/test_api_p0.py`):
-1. **`GET /api/kb/suggest?q=<text>&limit=2`**
-   - Calls `backend.core.rag.get_kb().search(q, top_k=min(limit, 4))` (returns `[]` if `len(q.strip()) < 3`).
-   - Returns `list[RagSource]`.
-2. **`GET /api/appeals/disputed`**
-   - Queries active (non-superseded) `incident_appeals` where `is_disputed = 1` joined with `appeals` and `incidents`.
-   - Returns `list` of `{appeal_id, external_id, incident_id, incident_title, timestamp, text: redacted_text, disputed_reason, clarification_question}` ordered by `appeal_id ASC`.
-3. **`POST /api/appeals/intake`**
-   - Accepts JSON: `{text: str (min 5 chars), building?: str, room?: str, is_anonymous: bool = False, source: str = "ucomplex_widget", attachment_name?: str}`.
-   - Generates a unique `external_id` (e.g. `#UC-{short_id}`) and current ISO timestamp, appends attachment note if provided (keeping text clean), calls `repo.import_appeals([appeal], [])`, looks up the incident assigned to that appeal, and returns `{external_id, appeal_id, incident_id, incident_title, category, priority, intent_type, status, is_safety_critical, rag_sources}`.
-   - Consistent `ErrorEnvelope` on validation errors.
+## Backend Requirements
+1. **SQLite Schema (`backend/db/database.py`):**
+   - Add table `notifications_outbox`:
+     `id INTEGER PRIMARY KEY, incident_id INTEGER NOT NULL REFERENCES incidents(id), channel TEXT NOT NULL DEFAULT 'email', recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, error_message TEXT, trigger_type TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))` + index on `(incident_id, id)`.
+   - Clear `notifications_outbox` inside `Repository.reset_incidents()` before deleting `incidents`.
+2. **Depersonalized Email Service (`backend/services/email_notifier.py`):**
+   - Build clean Russian official email `subject` & `body` strictly WITHOUT any raw appeal texts, student names, emails, or phone numbers! Include only: incident `#id`, priority, category, depersonalized title (for `is_sensitive_conflict`, use generic `"Чувствительное обращение (категория «Конфликт интересов»)"`), location (`building`/`room`), appeal count, recommended department, recommended action, trigger note (e.g. SLA breach), and link `http://localhost:3000/?incident={id}`.
+   - Read env vars from `.env.example`: `SMTP_HOST`, `SMTP_PORT` (default `587`), `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` (default `unipulse-demo@chesu.local`), `NOTIFY_TEST_EMAIL`.
+   - If `SMTP_USER` and `SMTP_PASS` are non-empty and recipient is present: try `smtplib.SMTP(host, port, timeout=8)` with `starttls()` + `login()` + `send_message()`. On success return `status="sent_smtp"`. On exception do NOT crash — return `status="failed"` (with `error_message`) so the UI still shows the email in Outbox!
+   - If `SMTP_USER` or `SMTP_PASS` is empty (default offline mode): return `status="outbox_demo"` with zero network calls.
+3. **Endpoints (`backend/api/routes.py` + `backend/db/repository.py`):**
+   - `POST /api/incidents/{id}/notify` → payload `{recipient?: str, trigger_type: "manual"|"route"|"escalate"|"sla_breach" = "manual", note?: str}` → resolves recipient (`recipient` > `NOTIFY_TEST_EMAIL` > department `escalation_contact` > `"dekanat-demo@chesu.local"`), sends/records email, writes `notify_email` audit event, returns `OutboxEmailOut`.
+   - `GET /api/notifications/outbox?incident_id=<optional>` → returns `list[OutboxEmailOut]` (`id, incident_id, incident_title, channel, recipient, subject, body, status, error_message, trigger_type, created_at`) ordered by `id DESC`.
+   - `POST /api/incidents/{id}/sla/simulate` → escalates priority one tier (`low→medium→high→critical`), sets `needs_human_review=True`, writes `sla_escalation` audit event, dispatches escalation email to `escalation_contact` / `NOTIFY_TEST_EMAIL`, returns `{incident: IncidentDetail, notification: OutboxEmailOut, sla_note: str}`.
+   - Also auto-log an outbox email (`trigger_type="route"` / `"escalate"`) when `action == "route"` or `action == "escalate"` runs in `Repository.action(...)` (safe offline because `outbox_demo` is pure SQLite).
+4. **Tests (`backend/tests/test_api_p0.py`):**
+   - Add pytest coverage verifying: depersonalization (no PII or raw confidential text leaks into Outbox email subject/body!), `POST /api/incidents/{id}/notify`, `GET /api/notifications/outbox`, `POST /api/incidents/{id}/sla/simulate`, and `reset_incidents()` clearing outbox.
 
-## Frontend Features (`frontend/**`)
-Preserve the exact ЧГУ UniPulse design system (`#0B262B`, `#0F8A7E`, `#F4F7F6`, `#E6F2EF`, `#F6E4B4`, crimson `#B91C1C`) and keep all existing T02 P0 workflows intact!
-
-1. **Top Header View Switcher:**
-   - Add clean 2-tab navigation in `brand-header`:
-     - **`Рабочее место сотрудника`** (existing T02 Triage Workspace)
-     - **`Демо UComplex`** (with badge count if there are pending disputed clarifications like `#002`!)
-2. **Live Clarification Inside Staff Workspace (`IncidentCard` → disputed `AppealCard`):**
-   - Inside the amber `#F6E4B4` disputed callout (e.g. `#002`), add an interactive **«Ответить на уточнение вживую»** block:
-     - Text input (so staff or jury can type any reply, e.g. *«остальные сайты открывались»*).
-     - 2 quick-fill chips for smooth 5-minute demo:
-       - `Остальные сайты открывались, не работал только UComplex` (triggers `split_to_new`)
-       - `Другие сайты тоже не открывались, интернета не было` (triggers `keep`, clears disputed status)
-     - Submit button calling `POST /api/appeals/{appeal.id}/clarify` with `{clarification_text, source: "staff_edit"}`.
-     - On success: immediately updates `detail` (`updated_incident`), redraws the React Flow Evidence Graph live, refreshes KPI strip & queue, displays `explanation` in a clear notice, and if `created_incident` was created (`split_to_new`), shows an **`Открыть новую проблему →`** action button!
-3. **Demo UComplex Student Portal + Embedded UniPulse Widget (`frontend/src/components/ucomplex-demo.tsx`):**
-   - Clean, realistic mock of the **ЧГУ UComplex** personal account (header «UComplex • Личный кабинет студента ЧГУ», demo schedule card for today's classes, quick campus links, clearly labeled as `Демо-интеграция виджета UniPulse`).
-   - **Block A — Live Pending Clarifications (`GET /api/appeals/disputed`):**
-     - If disputed appeals exist (e.g. `#002`), highlights an interactive card: *«UniPulse просит уточнить ваше обращение #002»* with `clarification_question`, 2 quick-reply chips + free-text input (`POST /api/appeals/{id}/clarify` with `source: "ucomplex_widget"`).
-     - After submitting, displays the AI decision explanation (`split_to_new` vs `keep`) and a prominent **`Показать обновлённый граф у сотрудника →`** button that switches to `Рабочее место сотрудника` and opens the updated/split incident directly!
-   - **Block B — Embedded UniPulse Appeal Widget (Text + Voice + Photo + 2 Live RAG Chips):**
-     - **Text input** + quick-fill demo scenario chips (e.g. *«Как получить справку об обучении?»* to trigger FAQ RAG chips, *«Запах гари из розетки в ауд. 108»* to trigger CRITICAL safety).
-     - **Voice dictation button:** Uses browser `SpeechRecognition` / `webkitSpeechRecognition` (`lang = "ru-RU"`) when available; when unsupported or denied, offers an instant 1-click fallback (*«Демо-диктовка (микрофон недоступен)»*) that fills a realistic spoken Russian transcript so live demo never breaks!
-     - **Photo attachment control:** File picker (`accept="image/*"`) with thumbnail preview & remove button, PLUS a 1-click *«Приложить демо-фото (ошибка UComplex)»* button for quick demo without hunting local files.
-     - **Optional fields:** Корпус selector (Главный корпус, ИМФиИТ, Медицинский институт, ИЭиФ, Общежитие №1), Аудитория input, checkbox `Отправить анонимно`.
-     - **2 Live RAG Self-Service Chips:** Debounced (250 ms) call to `GET /api/kb/suggest?q=<text>&limit=2`. Renders up to 2 cards under *«База знаний ЧГУ — возможно, ответ уже есть»* (`title`, `snippet`, `source_type` chip) + button *«Помогло, обращение не нужно»* (increments a local «Решено без тикета (RAG)» counter and clears the form).
-     - **Submit (`POST /api/appeals/intake`):** Sends the appeal to FastAPI, shows confirmation card with `external_id`, assigned category/priority (including CRITICAL alert if safety), and a **`Открыть в очереди сотрудника →`** button that switches tabs and selects that exact incident!
+## Frontend Requirements (`frontend/**`)
+Keep all existing T01–T03 workflows and authentic mobile-first `Демо UComplex` untouched & working!
+1. **3-Role Privacy Switch (`Студент` | `Сотрудник` | `Руководство`):**
+   - Add a sleek segmented role switch in the Staff Workspace (top bar of workspace): `Сотрудник` (default) | `Руководство` | `Студент`.
+   - Pass `role` to `GET /api/incidents/{id}?role=<role>` (update `api.incident(id, role, signal)`).
+   - Display a clear privacy banner at the top of `IncidentCard` whenever `detail.role_notice` is present (and show an indicator in `Руководство` mode explaining that anonymous/sensitive conflict texts are hidden by backend, and in `Студент` mode that only status & category summary are shown).
+   - Disable/hide staff-only mutation actions (`Подтвердить`, `Маршрутизировать`, `Объединить`, `Отделить`, `Email`, `SLA`) when viewing as `Руководство` or `Студент` so the role boundary is unmistakable!
+2. **Official Email & Accelerated SLA Controls (`IncidentCard`, in `staff` role):**
+   - **`Уведомить (Email)`** button → opens a compact modal with optional recipient input (pre-filled from department `escalation_contact` or default demo email), optional note, clear privacy notice *«Персональные данные и тексты обращений не включаются в письмо»*, submits `POST /api/incidents/{id}/notify`, shows toast + option to open Outbox!
+   - **`Симуляция SLA`** button → calls `POST /api/incidents/{id}/sla/simulate`, immediately updates `detail` (priority escalated, audit log updated), KPI strip, queue, and Outbox count, with a toast explaining the accelerated SLA escalation + link to inspect the generated escalation email!
+3. **Outbox Preview Modal (`Журнал Email` button with live badge count in the workspace toolbar):**
+   - Fetches `GET /api/notifications/outbox` and displays all official outgoing emails newest-first: status badge (`Отправлено SMTP` in mint / `Демо Outbox` in petrol-surface / `Ошибка SMTP` in amber), `trigger_type` label (`Маршрутизация`, `Эскалация SLA`, `Ручная отправка`), recipient, subject, full depersonalized email body preview, timestamp, and `Открыть проблему →` jump button.
+4. **Update `frontend/src/lib/labels.ts`:** Add Russian event labels for `notify_email` and `sla_escalation` so the Audit Trail displays them cleanly.
 
 ## Acceptance Criteria
-- `.venv/bin/python -m pytest -v backend/tests/` passes with new tests covering `/api/kb/suggest`, `/api/appeals/disputed`, and `/api/appeals/intake`.
-- `cd frontend && npm run build && npm run lint` passes with zero errors.
-- Live E2E verification with FastAPI (`:8000`) + Next.js (`:3000`):
-  - Load `Демо 5` → open `Демо UComplex` → see `#002` clarification prompt → send *«остальные сайты открывались»* → jump back to Staff Workspace → Room 305 drops from 3 to 2 appeals, `#002` is in its own incident, Evidence Graph and audit log updated live.
-  - In `Демо UComplex`, typing *«как получить справку об обучении»* shows 2 live RAG chips from `/api/kb/suggest`; submitting a new appeal via `/api/appeals/intake` immediately appears in the Staff Queue.
-- No files modified outside Allowed Scope; zero extra `.md` files created.
+- `.venv/bin/python -m pytest -v backend/tests/` passes all existing + new T04 tests.
+- `cd frontend && npm run lint` and `cd frontend && npm run build` (or `--webpack` if sandbox blocks Turbopack port) exit with code 0.
+- Switching roles on a sensitive/anonymous appeal (e.g. from `Демо 350`) visibly hides raw text in `Руководство` and hides appeals/graph in `Студент`.
+- Clicking `Симуляция SLA` or `Уведомить (Email)` creates a depersonalized official email visible immediately in `Журнал Email (Outbox)`.
+- Zero files touched outside Allowed Scope; zero new `.md` files created.
 
 ## Handoff (Codex Updates Only This Section — Max 5 Bullets)
-- T03 реализована: 3 типизированных API, живые уточнения сотрудника и студента, виджет UComplex с диктовкой, превью фото и самопомощью по RAG.
-- E2E Chromium с FastAPI :8000 и Next.js :3000: #002 отделяется, группа ауд. 305 уменьшается с 3 до 2, граф, KPI, очередь и аудит обновляются. Проверен и ответ сотрудника, сохраняющий группу.
-- Запрос о справке показал 2 источника RAG. Проверены счётчик без тикета, демо-диктовка, оба превью фото, CRITICAL в очереди и мобильная вкладка. Физический микрофон не проверялся.
-- Проверка из корня: `.venv/bin/python -m pytest -v backend/tests/` — 11/11. `cd frontend && npm run build -- --webpack && npm run lint` — успешно. Стандартный `npm run build` (Turbopack) в этой среде получает EPERM при открытии служебного порта.
+- T04 implemented. SQLite Outbox records manual, route, escalation and simulated SLA emails, including offline and SMTP failure statuses.
+- Workspace privacy previews, staff notification controls and Email journal are wired to the API. Free-form notes stay in staff audit history.
+- Browser smoke passed for all three roles, email preview, SLA audit, incident deep links and the mobile UComplex #002 clarification.
+- Verify with `.venv/bin/python -m pytest -v backend/tests/` (15 passed) and `cd frontend && npm run lint && npm run build` (passed).
+- SMTP success and failure were tested with a stub. Live delivery requires configured credentials and a test mailbox.

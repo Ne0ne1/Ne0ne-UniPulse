@@ -41,9 +41,14 @@ button, input, select { font: inherit; }
 .mode-pill svg { color: #8de0cd; }
 
 .main-content { padding-block: 22px 40px; }
-.workspace-title { margin-bottom: 16px; }
+.workspace-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; margin-bottom: 16px; }
 .workspace-title h1 { margin: 0; font-size: clamp(24px, 2.45vw, 36px); font-weight: 790; line-height: 1.13; letter-spacing: -.045em; }
 .workspace-title p { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+.privacy-switch { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 10px; background: var(--color-surface); }
+.privacy-switch button { padding: 6px 10px; border-radius: 7px; color: var(--color-petrol); font-size: 12px; font-weight: 720; }
+.privacy-switch button[aria-pressed="true"] { color: #fff; background: var(--color-petrol); }
+.privacy-switch button:not([aria-pressed="true"]):hover { background: #d3e8e2; }
+.privacy-switch button:disabled { opacity: .7; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 13px; padding: 10px 12px; border-color: var(--border); box-shadow: var(--shadow); }
 .toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .toolbar-export { margin-left: auto; }
@@ -134,6 +139,7 @@ select { min-width: 0; min-height: 32px; padding: 4px; background: #fff; color: 
 .status-label > span { width: 6px; height: 6px; border-radius: 50%; background: var(--color-mint); }
 .incident-header h2 { margin: 4px 0 8px; font-size: clamp(20px, 1.85vw, 29px); line-height: 1.17; font-weight: 780; letter-spacing: -.035em; }
 .incident-summary { margin-top: 7px; color: var(--muted); font-size: 13px; }
+.incident-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .hypothesis-banner, .confirmed-banner { display: flex; align-items: center; gap: 7px; margin-inline: 18px; padding: 7px 10px; border-radius: 8px; font-size: 12px; font-weight: 650; }
 .hypothesis-banner { background: var(--color-amber-panel); border: 1px solid var(--amber-edge); color: var(--amber-ink); }
 .confirmed-banner { background: var(--color-surface); border: 1px solid #a9d1c7; color: var(--mint-ink); }
@@ -222,6 +228,27 @@ select { min-width: 0; min-height: 32px; padding: 4px; background: #fff; color: 
 .modal-form select { min-height: 37px; font-size: 13px; }
 .form-error { color: var(--amber-ink); background: #fff7e2; padding: 8px; border-radius: 6px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 7px; }
+.modal-form input, .modal-form textarea { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; font-weight: 500; }
+.modal-form textarea { resize: vertical; }
+.email-privacy { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; background: var(--color-surface); color: var(--mint-ink); border-radius: 8px; font-size: 13px; }
+.email-privacy svg { flex: 0 0 auto; }
+.role-notice { margin: 14px 18px 0; }
+.badge.outbox-demo { color: var(--color-petrol); background: #dceae8; }
+.outbox-modal { width: min(840px, calc(100% - 32px)); }
+.outbox-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+.outbox-state { padding: 16px; }
+.outbox-list { padding: 8px; max-height: 60dvh; overflow-y: auto; border-right: 1px solid var(--border); }
+.outbox-item { display: grid; justify-items: start; gap: 4px; width: 100%; padding: 9px; border-radius: 8px; text-align: left; font-size: 13px; }
+.outbox-item:hover, .outbox-item[aria-pressed="true"] { background: var(--color-surface); }
+.outbox-item time, .outbox-preview > p { font-size: 12px; color: var(--muted); }
+.outbox-preview { display: grid; justify-items: start; align-content: start; gap: 8px; min-width: 0; padding: 14px; overflow-wrap: anywhere; }
+.outbox-preview h3 { font-size: 15px; font-weight: 740; }
+.outbox-body { width: 100%; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: #f8fbfa; white-space: pre-wrap; font-size: 13px; }
+
+@media (max-width: 600px) {
+  .outbox-layout { grid-template-columns: minmax(0, 1fr); }
+  .outbox-list { max-height: 24dvh; border-right: 0; border-bottom: 1px solid var(--border); }
+}
 
 @media (max-width: 1280px) {
   .frame { width: calc(100% - 44px); }
