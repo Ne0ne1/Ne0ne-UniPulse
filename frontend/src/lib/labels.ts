@@ -56,6 +56,7 @@ export const eventLabels: Record<string, string> = {
   escalate: "Приоритет повышен",
   clarification: "Получено уточнение",
   clarify: "Получено уточнение",
+  clarification_split: "Выделено после уточнения",
 };
 
 export function percent(value: number) {

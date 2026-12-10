@@ -8,6 +8,7 @@ import { useState, type FormEvent } from "react";
 import type { IncidentAction } from "@/lib/api";
 import { dateLabel, eventLabels, percent, roleLabels, sourceLabels, statusLabels } from "@/lib/labels";
 import type { AppealDetail, DepartmentIn, IncidentDetail, IncidentStatus, IncidentSummary } from "@/lib/types";
+import { ClarificationForm } from "./clarification-form";
 import { EvidenceGraph } from "./evidence-graph";
 import { IncidentBadges } from "./queue";
 import { Modal } from "./modal";
@@ -77,12 +78,13 @@ function ActionDialog({ action, detail, departments, incidents, busy, actionErro
   );
 }
 
-function AppealCard({ appeal, active, canSplit, busy, onSplit }: {
+function AppealCard({ appeal, active, canSplit, busy, onSplit, onClarify }: {
   appeal: AppealDetail;
   active: boolean;
   canSplit: boolean;
   busy: boolean;
   onSplit: () => void;
+  onClarify: (text: string) => Promise<boolean>;
 }) {
   const [original, setOriginal] = useState(false);
 
@@ -108,6 +110,7 @@ function AppealCard({ appeal, active, canSplit, busy, onSplit }: {
           <div className="disputed-title"><CircleHelp size={17} /> Почему связь спорная</div>
           {appeal.disputed_reason && <p>{appeal.disputed_reason}</p>}
           {appeal.clarification_question && <p><strong>Вопрос для уточнения</strong><br />{appeal.clarification_question}</p>}
+          <ClarificationForm label="Ответить на уточнение вживую" busy={busy} onSubmit={onClarify} />
         </div>
       )}
       {appeal.clarification_answer && <p><strong>Уточнение</strong><br />{appeal.clarification_answer}</p>}
@@ -118,13 +121,14 @@ function AppealCard({ appeal, active, canSplit, busy, onSplit }: {
   );
 }
 
-export function IncidentCard({ detail, departments, incidents, busy, actionError, onAction }: {
+export function IncidentCard({ detail, departments, incidents, busy, actionError, onAction, onClarify }: {
   detail: IncidentDetail;
   departments: DepartmentIn[];
   incidents: IncidentSummary[];
   busy: boolean;
   actionError?: string;
   onAction: (action: IncidentAction) => Promise<boolean>;
+  onClarify: (appealId: number, text: string) => Promise<boolean>;
 }) {
   const [dialog, setDialog] = useState<ChoiceAction | null>(null);
   const [activeAppeal, setActiveAppeal] = useState<number | null>(null);
@@ -176,6 +180,7 @@ export function IncidentCard({ detail, departments, incidents, busy, actionError
               canSplit={detail.appeal_count >= 2}
               busy={busy}
               onSplit={() => void onAction({ action: "split_appeal", appeal_id: appeal.id })}
+              onClarify={(text) => onClarify(appeal.id, text)}
             />
           ))}
         </div>

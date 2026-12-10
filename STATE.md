@@ -3,7 +3,7 @@
 > Updated **in place** by Antigravity. Keep compact (< 120 lines). Never create extra `.md` files.
 
 ## Status & Deadlines
-- **Phase:** T01 DONE & committed (`1fa22f5`, 8/8 pytest green) → Ready for T02 (P0 Frontend)
+- **Phase:** T02 DONE & committed (`1de2e67`, build+lint+8/8 pytest green) → Ready for T03 (P1.1 Live `#002` Clarification + Demo UComplex Widget)
 - **Deadline:** 12 Dec 2026, 09:00 (~39h left; 5-minute live defense on localhost)
 - **Hardware:** MacBook Air 16 GB RAM | Python 3.13.5 | Node v24.22.2
 - **API & Notifications:** Free Gemini API Key (Google AI Studio) + deterministic local offline fallback (works with Gemini OFF!) + optional Ollama + official **Email notifications (SMTP + Outbox log, NO Telegram)**
@@ -33,6 +33,10 @@
 - **Clarify (`POST /api/appeals/{id}/clarify`):**
   - Payload: `{clarification_text: str, source: "ucomplex_widget"|"staff_edit"}`.
   - Appends clarification to appeal (preserving `appeal.id`), calls `core.reevaluate_clarification(...)`, applies transaction (updates link/justification OR splits into new incident if `action_suggested=="split_to_new"` while preserving locked fields), logs audit event, returns `{action_applied, updated_incident, created_incident?, graph}`.
+- **UComplex Widget & KB Endpoints (T03):**
+  - `GET /api/kb/suggest?q=<text>&limit=2` → returns `list[RagSource]` via `backend.core.rag.get_kb().search(q, top_k=limit)` for instant self-service chips while typing.
+  - `GET /api/appeals/disputed` → returns open disputed appeals (`[{appeal_id, external_id, incident_id, incident_title, text, disputed_reason, clarification_question}]`) so the Demo UComplex widget can prompt the student live.
+  - `POST /api/appeals/intake` → JSON `{text, building?, room?, is_anonymous?, source: "ucomplex_widget", attachment_name?}` → runs through `repo.import_appeals(...)` with auto-generated `external_id` (`#UC-...`) and returns `{external_id, incident_id, incident_title, category, priority, intent_type, status, is_safety_critical, rag_sources}`.
 - **Error Envelope (all endpoints):** `{"error": {"code": "VALIDATION_ERROR|NOT_FOUND|CONFLICT|LLM_FALLBACK", "message": str, "details": dict}}`.
 
 ## Tech Stack & Brand Palette
@@ -45,7 +49,7 @@
 - **Codex:** `backend/db/`, `backend/api/`, `backend/main.py`, `backend/services/email_notifier.py`, `frontend/` — strictly per `TASK.md`.
 - **Task Sequence (1 Codex chat per task):**
   - `T01` (P0): ✅ DONE (`1fa22f5`) — FastAPI + SQLite WAL + CSV import/export + demo 5/350 + reset + actions + clarify.
-  - `T02` (P0): 🔄 IN PROGRESS — Next.js UI + Staff Triage Queue + React Flow Evidence Graph + Confirm/Split/Merge/Route + Export → **1st timed 2-min rehearsal (Gemini OFF)**.
-  - `T03` (P1.1): Live `#002` clarification + Demo UComplex embedded widget (text/voice/photo + 2 RAG chips).
+  - `T02` (P0): ✅ DONE (`1de2e67`) — Next.js UI + Staff Triage Queue + React Flow Evidence Graph + Confirm/Split/Merge/Route + Export.
+  - `T03` (P1.1): 🔄 IN PROGRESS — Live `#002` clarification (staff + student widget) + Demo UComplex embedded portal widget (text/voice/photo + 2 live RAG self-service chips).
   - `T04` (P1.2): Official Email notifications (SMTP + Outbox) + accelerated SLA escalation + 3-role privacy switch.
   - `T05` (P1.3): Executive Dashboard + SQL AI Agent + Benchmark tab + Provider Switch (`Gemini ↔ Local`).

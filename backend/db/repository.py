@@ -4,6 +4,8 @@ import json
 from time import perf_counter
 from uuid import uuid4
 
+from pydantic import BaseModel
+
 from backend.core import pipeline
 from backend.core.normalizer import normalize_appeal
 from backend.core.privacy import redact_pii
@@ -19,7 +21,11 @@ from backend.core.schemas import (
     IncidentDetail,
     IncidentDraft,
     IncidentEventOut,
+    IncidentStatus,
     IncidentSummary,
+    IntentType,
+    PriorityLevel,
+    RagSource,
     StaffActionRequest,
 )
 
@@ -30,6 +36,30 @@ class WorkflowError(Exception):
         self.status = status
         self.code = code
         self.details = details
+
+
+class DisputedAppeal(BaseModel):
+    appeal_id: int
+    external_id: str
+    incident_id: int
+    incident_title: str
+    timestamp: str
+    text: str
+    disputed_reason: str | None
+    clarification_question: str | None
+
+
+class AppealIntakeResult(BaseModel):
+    external_id: str
+    appeal_id: int
+    incident_id: int
+    incident_title: str
+    category: str
+    priority: PriorityLevel
+    intent_type: IntentType
+    status: IncidentStatus
+    is_safety_critical: bool
+    rag_sources: list[RagSource]
 
 
 INCIDENT_QUERY = """
@@ -273,6 +303,37 @@ class Repository:
     def incident(self, incident_id, role):
         with self.db.transaction() as db:
             return _detail(db, _incident(db, incident_id), role)
+
+    def disputed_appeals(self) -> list[DisputedAppeal]:
+        with self.db.transaction() as db:
+            rows = db.execute("""
+                SELECT a.id AS appeal_id, a.external_id, i.id AS incident_id,
+                       i.title AS incident_title, a.timestamp, a.redacted_text AS text,
+                       l.disputed_reason, l.clarification_question
+                FROM incident_appeals l
+                JOIN appeals a ON a.id = l.appeal_id
+                JOIN incidents i ON i.id = l.incident_id
+                WHERE l.is_disputed = 1 AND i.superseded_by IS NULL AND i.status <> 'resolved'
+                ORDER BY a.id
+            """)
+            return [DisputedAppeal.model_validate(dict(row)) for row in rows]
+
+    def appeal_assignment(self, external_id: str) -> AppealIntakeResult:
+        with self.db.transaction() as db:
+            row = db.execute("""
+                SELECT a.external_id, a.id AS appeal_id, i.id AS incident_id,
+                       i.title AS incident_title, i.category, i.priority, i.intent_type,
+                       i.status, i.is_safety_critical, i.rag_sources
+                FROM appeals a
+                JOIN incident_appeals l ON l.appeal_id = a.id
+                JOIN incidents i ON i.id = l.incident_id
+                WHERE a.external_id = ? AND i.superseded_by IS NULL
+            """, (external_id,)).fetchone()
+            if row is None:
+                raise WorkflowError(404, "NOT_FOUND", "Обращение не найдено.", external_id=external_id)
+            return AppealIntakeResult.model_validate({
+                **dict(row), "rag_sources": json.loads(row["rag_sources"]),
+            })
 
     def import_appeals(self, appeals: list[AppealIn], departments: list[DepartmentIn]):
         start = perf_counter()

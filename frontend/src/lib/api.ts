@@ -1,12 +1,18 @@
 import type {
   AnalyticsSummary,
+  AppealIntakeRequest,
+  AppealIntakeResult,
+  ClarificationRequest,
+  ClarificationResponse,
   DepartmentIn,
+  DisputedAppeal,
   ErrorEnvelope,
   Health,
   ImportCsvResponse,
   IncidentDetail,
   IncidentFilters,
   IncidentSummary,
+  RagSource,
   StaffActionRequest,
 } from "./types";
 
@@ -35,6 +41,14 @@ async function json<T>(path: string, options?: RequestInit): Promise<T> {
   return (await request(path, options)).json();
 }
 
+function post<T>(path: string, payload: object): Promise<T> {
+  return json<T>(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
 export type ImportSource = { demo: 5 | 350 } | { appeals: File; departments?: File };
 export type IncidentAction = Omit<StaffActionRequest, "actor_role">;
 
@@ -42,6 +56,12 @@ export const api = {
   health: (signal?: AbortSignal) => json<Health>("/health", { signal }),
   departments: (signal?: AbortSignal) => json<DepartmentIn[]>("/departments", { signal }),
   summary: (signal?: AbortSignal) => json<AnalyticsSummary>("/analytics/summary", { signal }),
+  disputed: (signal?: AbortSignal) => json<DisputedAppeal[]>("/appeals/disputed", { signal }),
+  clarify: (id: number, payload: ClarificationRequest) =>
+    post<ClarificationResponse>(`/appeals/${id}/clarify`, payload),
+  suggest: (text: string, signal?: AbortSignal) =>
+    json<RagSource[]>(`/kb/suggest?${new URLSearchParams({ q: text, limit: "2" })}`, { signal }),
+  intake: (payload: AppealIntakeRequest) => post<AppealIntakeResult>("/appeals/intake", payload),
   incidents(filters: IncidentFilters = {}, signal?: AbortSignal) {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(filters)) {
@@ -63,11 +83,7 @@ export const api = {
   },
   reset: () => json<{ status: "ok" }>("/demo/reset", { method: "POST" }),
   action: (id: number, action: IncidentAction) =>
-    json<IncidentDetail>(`/incidents/${id}/actions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...action, actor_role: "staff" }),
-    }),
+    post<IncidentDetail>(`/incidents/${id}/actions`, { ...action, actor_role: "staff" }),
   async exportIncidents(format: "csv" | "json") {
     const response = await request(`/export/incidents?format=${format}`);
     const url = URL.createObjectURL(await response.blob());

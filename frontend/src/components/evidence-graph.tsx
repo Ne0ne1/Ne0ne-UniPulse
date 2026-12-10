@@ -88,7 +88,7 @@ export function EvidenceGraph({ detail, activeAppeal, onAppeal }: {
     type: "evidence" as const,
     width: nodeWidth,
     height: nodeHeight,
-    position: { x: (node.position.x ?? 0) * 0.86, y: (node.position.y ?? 0) * 1.1 },
+    position: { x: (node.position.x ?? 0) * 1.05, y: (node.position.y ?? 0) * 1.1 },
     data: { ...node },
   })), [graph.nodes]);
   const bounds = useMemo(() => getNodesBounds(layout), [layout]);

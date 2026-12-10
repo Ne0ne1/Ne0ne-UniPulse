@@ -24,6 +24,52 @@ export interface RagSource {
   is_demo: boolean;
 }
 
+export interface DisputedAppeal {
+  appeal_id: number;
+  external_id: string;
+  incident_id: number;
+  incident_title: string;
+  timestamp: string;
+  text: string;
+  disputed_reason: string | null;
+  clarification_question: string | null;
+}
+
+export interface ClarificationRequest {
+  clarification_text: string;
+  source: "ucomplex_widget" | "staff_edit";
+}
+
+export interface ClarificationResponse {
+  action_applied: "keep" | "split_to_new" | "update_hypothesis";
+  explanation: string;
+  updated_incident: IncidentDetail;
+  created_incident: IncidentDetail | null;
+  graph: EvidenceGraph;
+}
+
+export interface AppealIntakeRequest {
+  text: string;
+  building?: string;
+  room?: string;
+  is_anonymous: boolean;
+  source: "ucomplex_widget";
+  attachment_name?: string;
+}
+
+export interface AppealIntakeResult {
+  external_id: string;
+  appeal_id: number;
+  incident_id: number;
+  incident_title: string;
+  category: string;
+  priority: PriorityLevel;
+  intent_type: IntentType;
+  status: IncidentStatus;
+  is_safety_critical: boolean;
+  rag_sources: RagSource[];
+}
+
 export interface GraphNode {
   id: string;
   type: "appeal" | "location" | "service" | "incident" | "department";

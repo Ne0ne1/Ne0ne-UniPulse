@@ -3,6 +3,7 @@
 import csv
 import io
 import sqlite3
+from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -139,6 +140,93 @@ def test_clarification_preserves_id_and_locked_fields(client):
     assert appeal["clarification_answer"] == "остальные сайты открывались"
     assert not appeal["is_disputed"]
     assert result["created_incident"]["events"][0]["event_type"] == "clarification_split"
+
+
+def test_kb_suggest_returns_ranked_sources(client):
+    assert client.get("/api/kb/suggest", params={"q": " а "}).json() == []
+    assert client.get("/api/kb/suggest", params={"q": "справка", "limit": 0}).json()["error"]["code"] == "VALIDATION_ERROR"
+    query = "как получить справку об обучении"
+    response = client.get("/api/kb/suggest", params={"q": query})
+    assert response.status_code == 200
+    sources = response.json()
+    assert len(sources) == 2
+    assert sources[0]["doc_id"] == "reg-02"
+    assert len({source["doc_id"] for source in sources}) == 2
+    assert all("справ" in source["title"].lower() for source in sources)
+    assert client.get("/api/kb/suggest", params={"q": query, "limit": 1}).json() == sources[:1]
+    assert len(client.get("/api/kb/suggest", params={"q": query, "limit": 99}).json()) <= 4
+
+
+def test_disputed_appeals_tracks_open_clarifications(client):
+    assert client.get("/api/appeals/disputed").json() == []
+    response = client.post("/api/import/csv?use_demo=true&demo_set=5")
+    assert response.status_code == 200, response.text
+    disputed, = client.get("/api/appeals/disputed").json()
+    assert disputed["external_id"] == "#002"
+    incident_id = disputed["incident_id"]
+    incident = detail(client, incident_id)
+    appeal = next(appeal for appeal in incident["appeals"] if appeal["external_id"] == "#002")
+    assert disputed == {
+        "appeal_id": appeal["id"], "external_id": "#002", "incident_id": incident_id,
+        "incident_title": incident["title"], "timestamp": appeal["timestamp"],
+        "text": appeal["redacted_text"], "disputed_reason": appeal["disputed_reason"],
+        "clarification_question": appeal["clarification_question"],
+    }
+
+    action(client, incident_id, "status_change", status="resolved")
+    assert client.get("/api/appeals/disputed").json() == []
+    action(client, incident_id, "reopen")
+    assert client.get("/api/appeals/disputed").json() == [disputed]
+
+    response = client.post(f"/api/appeals/{appeal['id']}/clarify", json={
+        "clarification_text": "Другие сайты тоже не открывались, интернета не было",
+        "source": "staff_edit",
+    })
+    assert response.status_code == 200, response.text
+    clarification = response.json()
+    assert clarification["action_applied"] == "keep"
+    assert clarification["updated_incident"]["appeal_count"] == 3
+    assert not clarification["updated_incident"]["has_disputed_links"]
+    assert client.get("/api/appeals/disputed").json() == []
+
+
+def test_appeal_intake_classifies_and_assigns_new_ticket(client):
+    invalid = client.post("/api/appeals/intake", json={"text": "  а  "})
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert client.get("/api/incidents").json() == []
+
+    payload = {
+        "text": " Запах гари из розетки в ауд. 108 ",
+        "building": "Главный корпус",
+        "room": "108",
+        "is_anonymous": True,
+        "attachment_name": r"C:\fakepath\socket.jpg",
+    }
+    response = client.post("/api/appeals/intake", json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["external_id"].startswith("#UC-")
+    assert result["priority"] == "critical"
+    assert result["category"] == "Безопасность"
+    assert result["intent_type"] == "incident"
+    assert result["is_safety_critical"]
+    incident = detail(client, result["incident_id"])
+    for field in ("status", "rag_sources", "priority", "category", "intent_type", "is_safety_critical"):
+        assert result[field] == incident[field]
+    assert result["incident_title"] == incident["title"]
+    appeal, = incident["appeals"]
+    assert appeal["id"] == result["appeal_id"]
+    assert appeal["external_id"] == result["external_id"]
+    assert appeal["source"] == "ucomplex_widget"
+    assert appeal["is_anonymous"] and appeal["room"] == "108"
+    assert appeal["text"] == "Запах гари из розетки в ауд. 108\n\nФото: socket.jpg"
+    assert datetime.fromisoformat(appeal["timestamp"])
+    assert client.get("/api/incidents").json()[0]["id"] == result["incident_id"]
+
+    another = client.post("/api/appeals/intake", json=payload)
+    assert another.status_code == 200, another.text
+    assert another.json()["external_id"] != result["external_id"]
 
 
 def test_role_views_and_errors(client):

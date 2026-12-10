@@ -2,91 +2,74 @@
 
 > Overwritten in place for every new task. Never duplicate into `TASK_01.md`, `TASK_02.md`, etc.
 
-- **Task ID:** T02 (P0 Frontend: Next.js + TypeScript + Tailwind + `@xyflow/react`)
+- **Task ID:** T03 (P1.1 Originality: Live `#002` Clarification + Demo UComplex Embedded Widget)
 - **Recommended Reasoning Effort:** `medium`
 - **Status:** `READY_FOR_CODEX`
 
 ## Objective
-Build the P0 **UniPulse ЧГУ** Staff Triage Workspace in `frontend/` using Next.js (App Router), TypeScript, Tailwind CSS, `@xyflow/react`, and `lucide-react`, styled in the official ЧГУ UniPulse palette from `STATE.md` and wired directly to the live FastAPI backend (`http://localhost:8000`).
+Implement the P1.1 killer demo flow for **UniPulse ЧГУ**:
+1. **Live `#002` Clarification** both inside the Staff Workspace (`IncidentCard`) and inside the **Demo UComplex** student portal widget — calling `POST /api/appeals/{id}/clarify` and updating the Evidence Graph, counts, rationale, and split incident live.
+2. **Demo UComplex Embedded Widget** (switched from the top brand header alongside `Рабочее место сотрудника`) featuring realistic ЧГУ student portal context, live disputed-appeal clarification prompt, multimodal appeal intake (**text + voice Web Speech API with safe offline fallback + photo attachment preview**), and **2 live RAG self-service chips** backed by FastAPI.
 
 ## Allowed Scope (Files / Folders Codex May Touch)
-- `frontend/**` (create Next.js app, components, typed API client, styles)
-- **DO NOT touch** `backend/**`, `data/**`, `STATE.md`, `AGENTS.md`, or `.gitignore`.
-- **ZERO extra `.md` files:** If Next.js scaffolding creates `frontend/README.md`, delete it immediately! Only `AGENTS.md`, `STATE.md`, and `TASK.md` may exist in the repository.
+- `backend/api/routes.py`
+- `backend/db/repository.py`
+- `backend/tests/test_api_p0.py`
+- `frontend/**`
+- **DO NOT touch** `backend/core/**`, `data/**`, `STATE.md`, `AGENTS.md`, or `.gitignore`.
+- **ZERO extra `.md` files:** Never create any new `.md` file anywhere in the repository.
 
-## Tech Stack & Brand Design System
-- **Framework:** Next.js (App Router, `src/` directory, TypeScript strict) + Tailwind CSS + `@xyflow/react` + `lucide-react`.
-- **API Base URL:** `process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"`.
-- **Official ЧГУ UniPulse Palette (mandatory):**
-  - Petrol `#0B262B` — header/sidebar/dark institutional accents & primary headings
-  - Mint `#0F8A7E` — primary CTAs, active tabs, confirmed badges, routed states
-  - Canvas `#F4F7F6` — page background
-  - Surface `#E6F2EF` — highlight cards, selected queue item, KPI accents
-  - Hypothesis / Disputed Banner `#F6E4B4` (with warm amber border `#D9A74A` & dark text `#5C3D0A`) — for `Гипотеза ИИ` and `Спорная связь` (`#002`)
-  - Safety CRITICAL `#B91C1C` / `#FEE2E2` — strictly reserved for `is_safety_critical` / `priority === "critical"`
-- **Language:** Clean Russian UI everywhere, desktop-first split layout optimized for `1280×800` / `1440×900` live projector defense.
+## Backend Additions (Minimal & Strictly Typed)
+Add 3 lightweight endpoints in `backend/api/routes.py` (+ helper in `backend/db/repository.py` + pytest coverage in `backend/tests/test_api_p0.py`):
+1. **`GET /api/kb/suggest?q=<text>&limit=2`**
+   - Calls `backend.core.rag.get_kb().search(q, top_k=min(limit, 4))` (returns `[]` if `len(q.strip()) < 3`).
+   - Returns `list[RagSource]`.
+2. **`GET /api/appeals/disputed`**
+   - Queries active (non-superseded) `incident_appeals` where `is_disputed = 1` joined with `appeals` and `incidents`.
+   - Returns `list` of `{appeal_id, external_id, incident_id, incident_title, timestamp, text: redacted_text, disputed_reason, clarification_question}` ordered by `appeal_id ASC`.
+3. **`POST /api/appeals/intake`**
+   - Accepts JSON: `{text: str (min 5 chars), building?: str, room?: str, is_anonymous: bool = False, source: str = "ucomplex_widget", attachment_name?: str}`.
+   - Generates a unique `external_id` (e.g. `#UC-{short_id}`) and current ISO timestamp, appends attachment note if provided (keeping text clean), calls `repo.import_appeals([appeal], [])`, looks up the incident assigned to that appeal, and returns `{external_id, appeal_id, incident_id, incident_title, category, priority, intent_type, status, is_safety_critical, rag_sources}`.
+   - Consistent `ErrorEnvelope` on validation errors.
 
-## Typed API Integration (`frontend/src/lib/types.ts` + `frontend/src/lib/api.ts`)
-Mirror `backend/core/schemas.py` exactly and handle `ErrorEnvelope` (`{error: {code, message, details}}`) cleanly in toast/inline alerts:
-- `GET /api/health` → `{status, llm_mode}`
-- `GET /api/departments` → `DepartmentIn[]`
-- `GET /api/analytics/summary` → KPI strip (`total_incidents`, `total_appeals`, `grouped_incidents`, `safety_critical_incidents`, `disputed_incidents`, breakdowns)
-- `POST /api/import/csv` → multipart `appeals_file` (+ optional `departments_file`), OR 1-click demos:
-  - `POST /api/import/csv?use_demo=true&demo_set=5` (классический стенд `#001–#005`)
-  - `POST /api/import/csv?use_demo=true&demo_set=350` (полный датасет 350 обращений)
-- `POST /api/demo/reset` → clears incidents/appeals (keeps departments & KB)
-- `GET /api/incidents` → filters: `category`, `priority`, `status`, `intent_type`, `department_id`, `only_groups`, `search`
-- `GET /api/incidents/{id}?role=staff` → `IncidentDetail` (`appeals`, `rag_sources`, `graph`, `events`)
-- `POST /api/incidents/{id}/actions` → `{action, appeal_id?, target_incident_id?, department_id?, status?, actor_role: "staff", note?}` → returns updated `IncidentDetail`
-- `GET /api/export/incidents?format=csv` and `?format=json` → browser download links/triggers
+## Frontend Features (`frontend/**`)
+Preserve the exact ЧГУ UniPulse design system (`#0B262B`, `#0F8A7E`, `#F4F7F6`, `#E6F2EF`, `#F6E4B4`, crimson `#B91C1C`) and keep all existing T02 P0 workflows intact!
 
-## Required P0 Features & User Flows
-1. **Top Brand Header & Import / Export Bar:**
-   - Brand lockup: **UniPulse ЧГУ** (`Цифровой пульс университета`) + live status pill (`API OK` + `Локальный ИИ` / `Gemini` mode from `/api/health`).
-   - File upload controls (drag-and-drop / file picker for `appeals.csv` + optional `departments.csv`) with `Импорт CSV` button.
-   - 1-click demo buttons: **`Демо 5 (#001–#005)`**, **`Демо 350`**, and **`Сбросить стенд`** (`POST /api/demo/reset`). Note: clicking Demo 5 or Demo 350 a second time without reset MUST call `/api/import/csv` directly and display the returned idempotency toast (`Импортировано: 0, пропущено дублей: N, время: X мс`).
-   - Export buttons: **`Экспорт CSV`** and **`Экспорт JSON`**.
-   - Compact KPI strip from `/api/analytics/summary` (Обращений, Инцидентов, Групп >1, CRITICAL, Спорных связей).
-2. **Left Pane — Очередь проблем (Triage Queue):**
-   - Search input + quick filter chips (`Все`, `Только группы`, `CRITICAL`, `Спорные связи`, `FAQ`, `Задержка процесса`) + dropdowns for `Категория`, `Статус`, `Подразделение`.
-   - Note: `Спорные связи` quick filter can filter client-side on `has_disputed_links === true`; other filters use `/api/incidents` query params.
-   - Incident list cards clearly highlight:
-     - `CRITICAL • Безопасность` crimson badge (top of queue when `is_safety_critical`)
-     - `intent_type` distinction badges: **`Инцидент`**, **`FAQ (справка)`**, **`Задержка процесса`**, **`Предложение`**
-     - **`Гипотеза ИИ`** (`#F6E4B4`) vs **`Подтверждено`** (`#0F8A7E` + lock icon when `locked_by_human`)
-     - **`Спорная связь`** amber badge when `has_disputed_links` (e.g. `#002`)
-     - Appeal count (`3 обр.`), location (`building` / `Ауд. room`), `time_window_label`, confidence %, `recommended_department_name`, status label.
-3. **Right Pane — Карточка проблемы + Интерактивный граф связей (`@xyflow/react`):**
-   - **Hypothesis Banner (`#F6E4B4`):** Shown when `is_hypothesis === true` (*«Причина и объединение являются гипотезой ИИ до подтверждения сотрудником»*). Turns into a mint confirmation strip when `locked_by_human && !is_hypothesis`.
-   - **Interactive Evidence Graph (`@xyflow/react`):**
-     - Renders `detail.graph.nodes` and `detail.graph.edges` (`@xyflow/react/dist/style.css` imported!).
-     - Custom styled nodes by `node.type` (`appeal`, `location`, `service`, `incident`, `department`) in ЧГУ UniPulse palette.
-     - Disputed nodes/edges (`is_disputed: true`) highlighted in amber dashed style; `is_critical` in crimson.
-     - Includes `<Controls />`, `<Background />`, auto `fitView` on incident/graph change, and clicking an `appeal` node highlights/scrolls to that appeal below.
-   - **Human-in-the-Loop Action Controls (all trigger live recalculation of detail, graph, KPI strip, and queue):**
-     - **`Подтвердить`** (`action: "confirm"`)
-     - **`Маршрутизировать`** (`action: "route"` with department dropdown from `/api/departments`)
-     - **`Объединить с…`** (`action: "merge_into"` with modal/popover selector of another active incident; after merge, refreshes queue and opens the merged target incident)
-     - **`Эскалировать`** (`action: "escalate"`) and **`Статус`** dropdown (`status_change` / `reopen`)
-   - **Appeals Breakdown & Split:**
-     - Lists every `AppealDetail`: `external_id`, `timestamp`, `redacted_text` (with PII badge if `pii_detected.length > 0` + toggle to show original `text`), `link_reason`, `similarity_score`.
-     - If `appeal.is_disputed` (e.g. `#002`): render a `#F6E4B4` highlight box displaying `disputed_reason` and `clarification_question`.
-     - **`Отделить в новую проблему`** button (`action: "split_appeal"`) on each appeal when `appeal_count >= 2`: recalculates `appeal_count` & graph live, refreshes queue, and shows a toast with a button to open the newly created incident (`created_incident_id` from last audit event).
-   - **Rationale, RAG Sources & Audit Trail:**
-     - `summary`, `grouping_rationale`, `recommended_action`.
-     - `rag_sources` cards (`title`, `snippet`, `source_type` badge).
-     - Collapsible `История действий` from `detail.events`.
+1. **Top Header View Switcher:**
+   - Add clean 2-tab navigation in `brand-header`:
+     - **`Рабочее место сотрудника`** (existing T02 Triage Workspace)
+     - **`Демо UComplex`** (with badge count if there are pending disputed clarifications like `#002`!)
+2. **Live Clarification Inside Staff Workspace (`IncidentCard` → disputed `AppealCard`):**
+   - Inside the amber `#F6E4B4` disputed callout (e.g. `#002`), add an interactive **«Ответить на уточнение вживую»** block:
+     - Text input (so staff or jury can type any reply, e.g. *«остальные сайты открывались»*).
+     - 2 quick-fill chips for smooth 5-minute demo:
+       - `Остальные сайты открывались, не работал только UComplex` (triggers `split_to_new`)
+       - `Другие сайты тоже не открывались, интернета не было` (triggers `keep`, clears disputed status)
+     - Submit button calling `POST /api/appeals/{appeal.id}/clarify` with `{clarification_text, source: "staff_edit"}`.
+     - On success: immediately updates `detail` (`updated_incident`), redraws the React Flow Evidence Graph live, refreshes KPI strip & queue, displays `explanation` in a clear notice, and if `created_incident` was created (`split_to_new`), shows an **`Открыть новую проблему →`** action button!
+3. **Demo UComplex Student Portal + Embedded UniPulse Widget (`frontend/src/components/ucomplex-demo.tsx`):**
+   - Clean, realistic mock of the **ЧГУ UComplex** personal account (header «UComplex • Личный кабинет студента ЧГУ», demo schedule card for today's classes, quick campus links, clearly labeled as `Демо-интеграция виджета UniPulse`).
+   - **Block A — Live Pending Clarifications (`GET /api/appeals/disputed`):**
+     - If disputed appeals exist (e.g. `#002`), highlights an interactive card: *«UniPulse просит уточнить ваше обращение #002»* with `clarification_question`, 2 quick-reply chips + free-text input (`POST /api/appeals/{id}/clarify` with `source: "ucomplex_widget"`).
+     - After submitting, displays the AI decision explanation (`split_to_new` vs `keep`) and a prominent **`Показать обновлённый граф у сотрудника →`** button that switches to `Рабочее место сотрудника` and opens the updated/split incident directly!
+   - **Block B — Embedded UniPulse Appeal Widget (Text + Voice + Photo + 2 Live RAG Chips):**
+     - **Text input** + quick-fill demo scenario chips (e.g. *«Как получить справку об обучении?»* to trigger FAQ RAG chips, *«Запах гари из розетки в ауд. 108»* to trigger CRITICAL safety).
+     - **Voice dictation button:** Uses browser `SpeechRecognition` / `webkitSpeechRecognition` (`lang = "ru-RU"`) when available; when unsupported or denied, offers an instant 1-click fallback (*«Демо-диктовка (микрофон недоступен)»*) that fills a realistic spoken Russian transcript so live demo never breaks!
+     - **Photo attachment control:** File picker (`accept="image/*"`) with thumbnail preview & remove button, PLUS a 1-click *«Приложить демо-фото (ошибка UComplex)»* button for quick demo without hunting local files.
+     - **Optional fields:** Корпус selector (Главный корпус, ИМФиИТ, Медицинский институт, ИЭиФ, Общежитие №1), Аудитория input, checkbox `Отправить анонимно`.
+     - **2 Live RAG Self-Service Chips:** Debounced (250 ms) call to `GET /api/kb/suggest?q=<text>&limit=2`. Renders up to 2 cards under *«База знаний ЧГУ — возможно, ответ уже есть»* (`title`, `snippet`, `source_type` chip) + button *«Помогло, обращение не нужно»* (increments a local «Решено без тикета (RAG)» counter and clears the form).
+     - **Submit (`POST /api/appeals/intake`):** Sends the appeal to FastAPI, shows confirmation card with `external_id`, assigned category/priority (including CRITICAL alert if safety), and a **`Открыть в очереди сотрудника →`** button that switches tabs and selects that exact incident!
 
 ## Acceptance Criteria
-- `cd frontend && npm run build` exits with code 0 (zero TypeScript or Next.js build errors).
-- `cd frontend && npm run lint` passes (or zero blocking errors).
-- With backend running on `:8000` and frontend on `:3000`:
-  - 1-click `Демо 5` shows 3 cards (`#001+#002+#003` with disputed `#002`, `#004` projector, `#005` certificate), interactive React Flow Evidence Graph renders all nodes/edges cleanly, and Confirm / Split / Merge / Route update counts, queue, and graph live without page reload.
-  - 1-click `Демо 350` loads 350 appeals, puts `CRITICAL` safety incidents at the top, separates `FAQ` vs `Задержка процесса`, and Export CSV/JSON downloads valid files.
-- No files modified outside `frontend/**`, and zero extra `.md` files created.
+- `.venv/bin/python -m pytest -v backend/tests/` passes with new tests covering `/api/kb/suggest`, `/api/appeals/disputed`, and `/api/appeals/intake`.
+- `cd frontend && npm run build && npm run lint` passes with zero errors.
+- Live E2E verification with FastAPI (`:8000`) + Next.js (`:3000`):
+  - Load `Демо 5` → open `Демо UComplex` → see `#002` clarification prompt → send *«остальные сайты открывались»* → jump back to Staff Workspace → Room 305 drops from 3 to 2 appeals, `#002` is in its own incident, Evidence Graph and audit log updated live.
+  - In `Демо UComplex`, typing *«как получить справку об обучении»* shows 2 live RAG chips from `/api/kb/suggest`; submitting a new appeal via `/api/appeals/intake` immediately appears in the Staff Queue.
+- No files modified outside Allowed Scope; zero extra `.md` files created.
 
 ## Handoff (Codex Updates Only This Section — Max 5 Bullets)
-- T02 реализована в `frontend/`: русская очередь с фильтрами и KPI, типизированный API, интерактивный граф, спорная связь #002, RAG и история.
-- В Chromium с FastAPI и локальным ИИ проверены оба демо, повторный импорт без дублей, CSV-импорт и ошибки, сброс, экспорт, Confirm / Split / Merge / Route / Escalate / Status и граф на 1280×800 и 1440×900. Демо 350 обновило KPI примерно за 2 с.
-- Сборка и линтер прошли без ошибок. Команда из корня: `cd frontend && npm run build && npm run lint`.
-- Для запуска при работающем FastAPI на :8000: `cd frontend && npm run dev`. По T02 открытых пунктов нет.
+- T03 реализована: 3 типизированных API, живые уточнения сотрудника и студента, виджет UComplex с диктовкой, превью фото и самопомощью по RAG.
+- E2E Chromium с FastAPI :8000 и Next.js :3000: #002 отделяется, группа ауд. 305 уменьшается с 3 до 2, граф, KPI, очередь и аудит обновляются. Проверен и ответ сотрудника, сохраняющий группу.
+- Запрос о справке показал 2 источника RAG. Проверены счётчик без тикета, демо-диктовка, оба превью фото, CRITICAL в очереди и мобильная вкладка. Физический микрофон не проверялся.
+- Проверка из корня: `.venv/bin/python -m pytest -v backend/tests/` — 11/11. `cd frontend && npm run build -- --webpack && npm run lint` — успешно. Стандартный `npm run build` (Turbopack) в этой среде получает EPERM при открытии служебного порта.

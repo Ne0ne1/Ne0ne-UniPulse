@@ -3,13 +3,17 @@
 import csv
 import io
 import json
+from datetime import datetime
 from typing import Annotated, Literal
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, Request, Response, UploadFile
-from pydantic import ValidationError
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
+from pydantic import BaseModel, StringConstraints, ValidationError
 
-from backend.core import pipeline
+from backend.core import pipeline, rag
 from backend.core.llm_gateway import get_gateway_config
+from backend.core.normalizer import normalize_appeal
+from backend.core.privacy import redact_pii
 from backend.core.schemas import (
     AppealIn,
     BenchmarkOut,
@@ -22,9 +26,10 @@ from backend.core.schemas import (
     IncidentSummary,
     IntentType,
     PriorityLevel,
+    RagSource,
     StaffActionRequest,
 )
-from backend.db.repository import Repository, WorkflowError
+from backend.db.repository import AppealIntakeResult, DisputedAppeal, Repository, WorkflowError
 
 router = APIRouter(prefix="/api")
 
@@ -34,6 +39,15 @@ def repository(request: Request) -> Repository:
 
 
 Repo = Annotated[Repository, Depends(repository)]
+
+
+class AppealIntakeRequest(BaseModel):
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3)]
+    building: str | None = None
+    room: str | None = None
+    is_anonymous: bool = False
+    source: str = "ucomplex_widget"
+    attachment_name: str | None = None
 
 
 def _csv_rows(content: bytes, required: set[str]):
@@ -162,6 +176,50 @@ def incident(
 @router.post("/incidents/{incident_id}/actions")
 def incident_action(incident_id: int, action: StaffActionRequest, repo: Repo) -> IncidentDetail:
     return repo.action(incident_id, action)
+
+
+@router.get("/kb/suggest")
+def suggest_kb(q: str, limit: Annotated[int, Query(ge=1)] = 2) -> list[RagSource]:
+    q = q.strip()
+    if len(q) < 3:
+        return []
+    q, _ = redact_pii(q)
+    kb = rag.get_kb()
+    top_k = min(limit, 4)
+    sources = kb.search(q, top_k=top_k)
+    if 0 < len(sources) < top_k:
+        # A category match can surface related guidance when lexical recall is sparse.
+        category = normalize_appeal(AppealIn(external_id="", timestamp="", text=q)).category
+        seen = {source.doc_id for source in sources}
+        sources.extend(source for source in kb.search(q, category=category, top_k=top_k)
+                       if source.doc_id not in seen)
+    return sources[:top_k]
+
+
+@router.get("/appeals/disputed")
+def disputed_appeals(repo: Repo) -> list[DisputedAppeal]:
+    return repo.disputed_appeals()
+
+
+@router.post("/appeals/intake")
+def intake_appeal(payload: AppealIntakeRequest, repo: Repo) -> AppealIntakeResult:
+    text = payload.text
+    if payload.attachment_name:
+        filename = payload.attachment_name.replace("\\", "/").rsplit("/", 1)[-1]
+        filename = " ".join(filename.split())
+        if filename:
+            text = f"{text}\n\nФото: {filename}"
+    appeal = AppealIn(
+        external_id=f"#UC-{uuid4().hex.upper()}",
+        timestamp=datetime.now().isoformat(timespec="seconds"),
+        text=text,
+        building=payload.building,
+        room=payload.room,
+        source=payload.source,
+        is_anonymous=payload.is_anonymous,
+    )
+    repo.import_appeals([appeal], [])
+    return repo.appeal_assignment(appeal.external_id)
 
 
 @router.post("/appeals/{appeal_id}/clarify")
