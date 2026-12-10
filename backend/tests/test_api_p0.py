@@ -1,0 +1,178 @@
+"""End-to-end smoke tests for the P0 API with an isolated SQLite database."""
+
+import csv
+import io
+import sqlite3
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.core import pipeline
+from backend.core.llm_gateway import get_gateway_config
+from backend.main import ROOT, create_app
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_gateway_config(), "provider", "local_fallback")
+    monkeypatch.setenv("UNIPULSE_USE_FASTEMBED", "0")
+    path = tmp_path / "p0.db"
+    with TestClient(create_app(database_path=path)) as test_client:
+        yield test_client
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def upload(client, rows, departments=None):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["external_id", "timestamp", "text", "building", "room", "is_anonymous"])
+    writer.writerows(rows)
+    files = {"appeals_file": ("appeals.csv", output.getvalue().encode(), "text/csv")}
+    if departments:
+        files["departments_file"] = ("departments.csv", departments.encode(), "text/csv")
+    response = client.post("/api/import/csv", files=files)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def detail(client, incident_id, role="staff"):
+    response = client.get(f"/api/incidents/{incident_id}", params={"role": role})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def action(client, incident_id, action_type, **kwargs):
+    response = client.post(f"/api/incidents/{incident_id}/actions", json={"action": action_type, **kwargs})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_demo_import_and_duplicate_export(client):
+    assert client.get("/api/health").json()["status"] == "ok"
+    assert client.get("/api/departments").json()
+    response = client.post("/api/import/csv?use_demo=true")
+    first = response.json()
+    assert first["imported"] > 0
+    assert first["llm_mode"] == "local_fallback"
+    duplicate = client.post("/api/import/csv?use_demo=true").json()
+    assert duplicate["imported"] == 0
+    assert duplicate["skipped_duplicates"] == first["imported"]
+    assert client.get("/api/analytics/summary").json()["total_appeals"] == first["imported"]
+    groups = client.get("/api/incidents?only_groups=true&search=СЕТИ").json()
+    assert groups and all(group["appeal_count"] > 1 for group in groups)
+    response = client.get("/api/export/incidents?format=csv")
+    assert response.headers["content-disposition"].endswith('filename="incidents.csv"')
+    assert len(list(csv.DictReader(io.StringIO(response.text)))) == first["incidents_created"]
+    assert len(client.get("/api/export/incidents?format=json").json()) == first["incidents_created"]
+    assert client.get("/api/benchmark/run").json()["dataset_size"] > 0
+
+    all_items = client.get("/api/incidents").json()
+    assert all_items[0]["is_safety_critical"] and all_items[0]["priority"] == "critical"
+
+    assert client.post("/api/demo/reset").json()["status"] == "ok"
+    assert client.get("/api/incidents").json() == []
+    demo5 = client.post("/api/import/csv?use_demo=true&demo_set=5").json()
+    assert demo5["imported"] == 5 and demo5["incidents_created"] == 3
+
+
+def test_incremental_import_respects_manual_actions(client):
+    bid = "Главный корпус (Шерипова 32)"
+    upload(client, [["", "2026-12-10 09:10", "В аудитории 305 пропал интернет.", bid, "305", False]])
+    duplicate = upload(client, [["", "2026-12-10 09:10", " в аудитории 305  пропал интернет. ", bid, "305", False]])
+    assert duplicate["imported"] == 0 and duplicate["skipped_duplicates"] == 1
+    original = client.get("/api/incidents").json()[0]
+    second = upload(client, [
+        ["wifi-2", "2026-12-10 09:15", "В аудитории 305 пропал интернет.", bid, "305", False],
+    ])
+    assert second["incidents_updated"] == 1
+    incident_id = original["id"]
+    confirmed = action(client, incident_id, "confirm")
+    assert confirmed["locked_by_human"] and not confirmed["is_hypothesis"]
+    third = upload(client, [
+        ["wifi-3", "2026-12-10 09:19", "В аудитории 305 пропал интернет.", bid, "305", False],
+    ], "id,name,area\nops,Дежурная служба,Прочее\n")
+    assert third["incidents_created"] == 1 and third["incidents_updated"] == 0
+    group = detail(client, incident_id)
+    assert group["appeal_count"] == 2 and group["cluster_key"] == confirmed["cluster_key"]
+
+    routed = action(client, incident_id, "route", department_id="ops")
+    assert routed["status"] == "routed"
+    assert any(node["label"] == "Дежурная служба" for node in routed["graph"]["nodes"])
+    action(client, incident_id, "status_change", status="resolved")
+    assert action(client, incident_id, "reopen")["reopen_count"] == 1
+    assert action(client, incident_id, "escalate")["priority"] == "high"
+
+    appeal_id = group["appeals"][0]["id"]
+    split = action(client, incident_id, "split_appeal", appeal_id=appeal_id)
+    split_id = split["events"][-1]["payload"]["created_incident_id"]
+    assert split["appeal_count"] == 1
+    assert detail(client, split_id)["appeals"][0]["id"] == appeal_id
+    merged = action(client, split_id, "merge_into", target_incident_id=incident_id)
+    assert merged["appeal_count"] == 2 and merged["locked_by_human"]
+    assert sum(node["type"] == "appeal" for node in merged["graph"]["nodes"]) == 2
+    assert action(client, incident_id, "split_appeal", appeal_id=appeal_id)["appeal_count"] == 1
+
+
+def test_clarification_preserves_id_and_locked_fields(client):
+    path = ROOT / "data/appeals_demo5.csv"
+    response = client.post("/api/import/csv", files={"appeals_file": (path.name, path.read_bytes())})
+    assert response.status_code == 200, response.text
+    group = client.get("/api/incidents?only_groups=true").json()[0]
+    incident_id = group["id"]
+    initial = action(client, incident_id, "confirm")
+    disputed = next(appeal for appeal in initial["appeals"] if appeal["external_id"] == "#002")
+    assert disputed["is_disputed"]
+    appeal_id = disputed["id"]
+
+    response = client.post(f"/api/appeals/{appeal_id}/clarify", json={
+        "clarification_text": "остальные сайты открывались",
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["action_applied"] == "split_to_new"
+    assert result["updated_incident"]["appeal_count"] == initial["appeal_count"] - 1
+    for field in ("title", "grouping_rationale", "locked_by_human", "status"):
+        assert result["updated_incident"][field] == initial[field]
+    appeal = result["created_incident"]["appeals"][0]
+    assert appeal["id"] == appeal_id
+    assert appeal["clarification_answer"] == "остальные сайты открывались"
+    assert not appeal["is_disputed"]
+    assert result["created_incident"]["events"][0]["event_type"] == "clarification_split"
+
+
+def test_role_views_and_errors(client):
+    raw_text = "Секретное обращение. Мой адрес test@example.org."
+    upload(client, [["A-1", "2026-12-10 09:10", raw_text, "", "", True]])
+    incident_id = client.get("/api/incidents").json()[0]["id"]
+    staff = detail(client, incident_id)
+    assert staff["appeals"][0]["text"] == raw_text
+    assert "test@example.org" not in staff["appeals"][0]["redacted_text"]
+    manager = detail(client, incident_id, "executive")
+    assert manager["appeals"][0]["text"] == "" and manager["appeal_count"] == 1
+    assert "Секретное обращение" not in str(manager)
+    student = detail(client, incident_id, "student")
+    assert student["appeals"] == [] and student["graph"]["nodes"] == [] and student["role_notice"]
+
+    assert client.get("/api/incidents/9999").json()["error"]["code"] == "NOT_FOUND"
+    assert client.post("/api/import/csv").json()["error"]["code"] == "VALIDATION_ERROR"
+    response = client.post(f"/api/incidents/{incident_id}/actions",
+                           json={"action": "split_appeal", "appeal_id": staff["appeals"][0]["id"]})
+    assert response.status_code == 409 and response.json()["error"]["code"] == "CONFLICT"
+    response = client.get("/api/health", headers={"Origin": "http://localhost:3000"})
+    assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
+
+
+def test_import_rolls_back_if_core_fails(client, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("Simulated processing failure")
+
+    content = b"external_id,timestamp,text\nretry-1,2026-12-10 09:00,Test appeal\n"
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "analyze_batch", fail)
+        response = client.post("/api/import/csv", files={"appeals_file": ("appeals.csv", content)})
+        assert response.status_code == 500
+        assert response.json()["error"]["code"] == "INTERNAL_ERROR"
+
+    response = client.post("/api/import/csv", files={"appeals_file": ("appeals.csv", content)})
+    assert response.status_code == 200 and response.json()["imported"] == 1

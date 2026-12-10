@@ -1,0 +1,1 @@
+"""UniPulse ЧГУ backend package."""

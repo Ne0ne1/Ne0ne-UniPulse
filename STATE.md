@@ -1,0 +1,50 @@
+# STATE.md — UniPulse ЧГУ (Single Source of Truth)
+
+> Updated **in place** by Antigravity. Keep compact (< 120 lines). Never create extra `.md` files.
+
+## Status & Deadlines
+- **Phase:** Architecture & Contracts LOCKED (cross-reviewed with Codex) → Ready for T01
+- **Deadline:** 12 Dec 2026, 09:00 (~39h left; 5-minute live defense on localhost)
+- **Hardware:** MacBook Air 16 GB RAM | Python 3.13.5 | Node v24.22.2
+- **API & Notifications:** Free Gemini API Key (Google AI Studio) + deterministic local offline fallback (works with Gemini OFF!) + optional Ollama + official **Email notifications (SMTP + Outbox log, NO Telegram)**
+
+## Product Vision & 5-Minute Winning Demo Flow
+**UniPulse («Цифровой пульс университета»)** for ЧГУ им. А. А. Кадырова — AI incident intelligence & management decision platform.
+1. **Min 0–2 (P0 Gate — 45 pts):** Upload unseen `appeals.csv` → hybrid AI groups `#001+#002+#003` (Room 305 network), keeps `#004` (projector) & `#005` (certificate) separate, separates *FAQ* vs *process delay*, flags single-appeal safety as `CRITICAL`, renders **Evidence Graph** (`React Flow`), lets staff **Confirm / Split / Merge / Route** with live recalculation & CSV/JSON export. **Must pass in < 2 min even with Gemini OFF!**
+2. **Min 2–3.5 (P1.1 Originality):** Disputed link `#002` (*"не открывается UComplex — неизвестно, работали ли другие сайты"*) → live clarification via **Demo UComplex** widget (or jury typing *"остальные сайты открывались"*) → live graph & justification update.
+3. **Min 3.5–4.5 (P1.2–P1.3):** Official **Email notification** (depersonalized SMTP + Outbox preview) + accelerated SLA escalation → **Executive Dashboard** + SQL AI Agent (*«Какие проблемы повторились после Решено?»*) → **Benchmark tab** (real Precision/Recall/F1 + time saved) + Privacy 3-role view & Provider Switch (`Gemini ↔ Local`).
+
+## Typed Integration Contract (`backend/core/schemas.py` → `backend/api` → `frontend`)
+- **Ownership boundary:** `backend/core/` = pure stateless computation (no DB writes). `backend/db/` + `backend/api/` = IDs, SQLite transactions, audit log (`incident_events`), manual-override locking.
+- **Core entrypoints:**
+  - `analyze_batch(appeals: list[AppealIn], departments: list[DepartmentIn], existing: list[IncidentSummary]) -> BatchAnalysisOut`
+  - `reevaluate_clarification(appeal: AppealIn, clarification_text: str, incident: IncidentDetail, departments: list[DepartmentIn]) -> ClarificationOut`
+  - `run_benchmark(gold_path: str, departments_path: str) -> BenchmarkOut`
+- **Core output schema (example `#001–#005`):**
+  - `IncidentDraft`: `{cluster_key, title, is_hypothesis: true, category, intent_type: "incident"|"faq"|"process_delay"|"suggestion", priority: "critical"|"high"|"medium"|"low", is_safety_critical, is_sensitive_conflict, confidence: 0..1, needs_human_review, summary, grouping_rationale, recommended_department_id, recommended_action, rag_sources: [...], links: [AppealLink]}`
+  - `AppealLink`: `{external_id, link_reason, similarity_score, is_disputed: bool, disputed_reason: str|None, clarification_question: str|None}` (e.g. `#002`: `is_disputed=true`, `disputed_reason="Совпали аудитория 305 и время (10 мин), но неизвестно, работали ли другие сайты"`, `clarification_question="В ауд. 305 не открывался только UComplex или другие сайты тоже?"`)
+- **Idempotent CSV Import (`POST /api/import/csv`):**
+  - Deduplication key: `external_id` (if present in CSV, e.g. `#001`) else `sha256(norm_text|timestamp|location)[:16]`.
+  - Re-import skips existing keys, never overwrites `locked_by_human=true` incidents, returns `{imported, skipped_duplicates, incidents_created, incidents_updated, llm_mode: "gemini"|"local_fallback", elapsed_ms}`.
+- **Staff Actions (`POST /api/incidents/{id}/actions`):**
+  - Payload: `{action: "confirm"|"split_appeal"|"merge_into"|"route"|"status_change"|"reopen", appeal_id?, target_incident_id?, department_id?, status?, actor_role, note?}`.
+  - Sets `locked_by_human=true` on confirm/split/merge/route, recalculates `appeal_count` & `graph`, writes `incident_events` audit row, returns updated `IncidentDetail` (with `graph: {nodes, edges}`).
+- **Clarify (`POST /api/appeals/{id}/clarify`):**
+  - Payload: `{clarification_text: str, source: "ucomplex_widget"|"staff_edit"}`.
+  - Appends clarification to appeal (preserving `appeal.id`), calls `core.reevaluate_clarification(...)`, applies transaction (updates link/justification OR splits into new incident if `action_suggested=="split_to_new"` while preserving locked fields), logs audit event, returns `{action_applied, updated_incident, created_incident?, graph}`.
+- **Error Envelope (all endpoints):** `{"error": {"code": "VALIDATION_ERROR|NOT_FOUND|CONFLICT|LLM_FALLBACK", "message": str, "details": dict}}`.
+
+## Tech Stack & Brand Palette
+- **Backend (`backend/`):** Python 3.13 + FastAPI + SQLite (WAL) + **FastEmbed** (`paraphrase-multilingual-MiniLM-L12-v2` ONNX + TF-IDF fallback) + **OpenAI Python SDK** (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` → Gemini / Ollama).
+- **Frontend (`frontend/`):** Next.js (App Router) + TypeScript + Tailwind CSS + shadcn/ui + **`@xyflow/react`** (Evidence Graph) + `recharts` + `lucide-react`.
+- **Official ЧГУ UniPulse Palette:** `#0B262B` (petrol), `#0F8A7E` (mint), `#F4F7F6` (canvas), `#E6F2EF` (cards), `#F6E4B4` (hypothesis/disputed banner).
+
+## Directory Ownership & Phased Roadmap
+- **Antigravity:** `STATE.md`, `TASK.md`, `data/` (`appeals.csv`, `departments.csv`, `kb_regulations.json`, `benchmark_gold.csv`), `backend/core/` (`schemas.py`, `privacy.py`, `normalizer.py`, `clusterer.py`, `llm_gateway.py`, `rag.py`, `evaluator.py`), `backend/requirements.txt`, QA & timed rehearsals.
+- **Codex:** `backend/db/`, `backend/api/`, `backend/main.py`, `backend/services/email_notifier.py`, `frontend/` — strictly per `TASK.md`.
+- **Task Sequence (1 Codex chat per task):**
+  - `T01` (P0): FastAPI + SQLite persistence + CSV import/export + actions + clarify.
+  - `T02` (P0): Next.js UI + Staff Triage Queue + React Flow Evidence Graph + Export → **1st timed 2-min rehearsal (Gemini OFF)**.
+  - `T03` (P1.1): Live `#002` clarification + Demo UComplex embedded widget (text/voice/photo + 2 RAG chips).
+  - `T04` (P1.2): Official Email notifications (SMTP + Outbox) + accelerated SLA escalation + 3-role privacy switch.
+  - `T05` (P1.3): Executive Dashboard + SQL AI Agent + Benchmark tab + Provider Switch (`Gemini ↔ Local`).
