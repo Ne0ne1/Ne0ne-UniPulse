@@ -1,0 +1,173 @@
+export type IntentType = "incident" | "faq" | "process_delay" | "suggestion";
+export type PriorityLevel = "critical" | "high" | "medium" | "low";
+export type IncidentStatus = "detected" | "routed" | "accepted" | "in_progress" | "verification" | "resolved" | "reopened";
+export type ActorRole = "student" | "staff" | "executive" | "system";
+export type StaffActionType = "confirm" | "split_appeal" | "merge_into" | "route" | "status_change" | "reopen" | "escalate";
+export type LLMMode = "gemini" | "ollama" | "openai_compat" | "local_fallback";
+
+export interface DepartmentIn {
+  id: string;
+  name: string;
+  area: string;
+  categories: string[];
+  keywords: string[];
+  escalation_contact: string | null;
+  is_demo: boolean;
+}
+
+export interface RagSource {
+  doc_id: string;
+  title: string;
+  snippet: string;
+  source_type: "regulation" | "past_incident" | "faq";
+  score: number;
+  is_demo: boolean;
+}
+
+export interface GraphNode {
+  id: string;
+  type: "appeal" | "location" | "service" | "incident" | "department";
+  label: string;
+  subtitle: string | null;
+  is_disputed: boolean;
+  is_critical: boolean;
+  position: Record<string, number>;
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  label: string;
+  is_disputed: boolean;
+  animated: boolean;
+}
+
+export interface EvidenceGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface IncidentSummary {
+  id: number;
+  cluster_key: string;
+  title: string;
+  is_hypothesis: boolean;
+  category: string;
+  intent_type: IntentType;
+  priority: PriorityLevel;
+  status: IncidentStatus;
+  is_safety_critical: boolean;
+  is_sensitive_conflict: boolean;
+  locked_by_human: boolean;
+  confidence: number;
+  needs_human_review: boolean;
+  has_disputed_links: boolean;
+  appeal_count: number;
+  building: string | null;
+  room: string | null;
+  time_window_label: string;
+  recommended_department_id: string;
+  recommended_department_name: string;
+  reopen_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AppealDetail {
+  id: number;
+  external_id: string;
+  timestamp: string;
+  text: string;
+  redacted_text: string;
+  pii_detected: string[];
+  building: string | null;
+  room: string | null;
+  category: string;
+  intent_type: IntentType;
+  source: string;
+  is_anonymous: boolean;
+  link_reason: string | null;
+  similarity_score: number | null;
+  is_disputed: boolean;
+  disputed_reason: string | null;
+  clarification_question: string | null;
+  clarification_answer: string | null;
+}
+
+export interface IncidentEventOut {
+  id: number;
+  incident_id: number;
+  event_type: string;
+  actor_role: ActorRole;
+  note: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface IncidentDetail extends IncidentSummary {
+  summary: string;
+  grouping_rationale: string;
+  recommended_action: string;
+  appeals: AppealDetail[];
+  rag_sources: RagSource[];
+  graph: EvidenceGraph;
+  events: IncidentEventOut[];
+  role_notice: string | null;
+}
+
+export interface ImportCsvResponse {
+  imported: number;
+  skipped_duplicates: number;
+  incidents_created: number;
+  incidents_updated: number;
+  pii_redacted_count: number;
+  llm_mode: LLMMode;
+  elapsed_ms: number;
+}
+
+export interface StaffActionRequest {
+  action: StaffActionType;
+  appeal_id?: number | null;
+  target_incident_id?: number | null;
+  department_id?: string | null;
+  status?: IncidentStatus | null;
+  actor_role: ActorRole;
+  note?: string | null;
+}
+
+export interface ErrorEnvelope {
+  error: {
+    code: "VALIDATION_ERROR" | "NOT_FOUND" | "CONFLICT" | "LLM_FALLBACK" | "INTERNAL_ERROR";
+    message: string;
+    details: Record<string, unknown>;
+  };
+}
+
+export interface AnalyticsSummary {
+  total_incidents: number;
+  total_appeals: number;
+  grouped_incidents: number;
+  safety_critical_incidents: number;
+  disputed_incidents: number;
+  by_category: Record<string, number>;
+  by_priority: Partial<Record<PriorityLevel, number>>;
+  by_status: Partial<Record<IncidentStatus, number>>;
+  by_intent_type: Partial<Record<IntentType, number>>;
+  by_department: Record<string, number>;
+}
+
+export interface IncidentFilters {
+  category?: string;
+  priority?: PriorityLevel;
+  status?: IncidentStatus;
+  intent_type?: IntentType;
+  department_id?: string;
+  only_groups?: boolean;
+  search?: string;
+}
+
+export interface Health {
+  status: "ok";
+  llm_mode: LLMMode;
+}

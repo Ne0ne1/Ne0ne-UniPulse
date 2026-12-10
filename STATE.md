@@ -3,7 +3,7 @@
 > Updated **in place** by Antigravity. Keep compact (< 120 lines). Never create extra `.md` files.
 
 ## Status & Deadlines
-- **Phase:** Architecture & Contracts LOCKED (cross-reviewed with Codex) → Ready for T01
+- **Phase:** T01 DONE & committed (`1fa22f5`, 8/8 pytest green) → Ready for T02 (P0 Frontend)
 - **Deadline:** 12 Dec 2026, 09:00 (~39h left; 5-minute live defense on localhost)
 - **Hardware:** MacBook Air 16 GB RAM | Python 3.13.5 | Node v24.22.2
 - **API & Notifications:** Free Gemini API Key (Google AI Studio) + deterministic local offline fallback (works with Gemini OFF!) + optional Ollama + official **Email notifications (SMTP + Outbox log, NO Telegram)**
@@ -23,9 +23,10 @@
 - **Core output schema (example `#001–#005`):**
   - `IncidentDraft`: `{cluster_key, title, is_hypothesis: true, category, intent_type: "incident"|"faq"|"process_delay"|"suggestion", priority: "critical"|"high"|"medium"|"low", is_safety_critical, is_sensitive_conflict, confidence: 0..1, needs_human_review, summary, grouping_rationale, recommended_department_id, recommended_action, rag_sources: [...], links: [AppealLink]}`
   - `AppealLink`: `{external_id, link_reason, similarity_score, is_disputed: bool, disputed_reason: str|None, clarification_question: str|None}` (e.g. `#002`: `is_disputed=true`, `disputed_reason="Совпали аудитория 305 и время (10 мин), но неизвестно, работали ли другие сайты"`, `clarification_question="В ауд. 305 не открывался только UComplex или другие сайты тоже?"`)
-- **Idempotent CSV Import (`POST /api/import/csv`):**
+- **Idempotent CSV Import (`POST /api/import/csv`) & Reset (`POST /api/demo/reset`):**
+  - Supports multipart `appeals_file` (+ optional `departments_file`) OR 1-click demo `?use_demo=true&demo_set=5|350` (`5` → `appeals_demo5.csv`, `350` → `appeals.csv`). `POST /api/demo/reset` clears incidents/appeals while preserving `departments` and `kb_docs`.
   - Deduplication key: `external_id` (if present in CSV, e.g. `#001`) else `sha256(norm_text|timestamp|location)[:16]`.
-  - Re-import skips existing keys, never overwrites `locked_by_human=true` incidents, returns `{imported, skipped_duplicates, incidents_created, incidents_updated, llm_mode: "gemini"|"local_fallback", elapsed_ms}`.
+  - Re-import skips existing keys, never overwrites `locked_by_human=true` incidents, returns `{imported, skipped_duplicates, incidents_created, incidents_updated, pii_redacted_count, llm_mode, elapsed_ms}`.
 - **Staff Actions (`POST /api/incidents/{id}/actions`):**
   - Payload: `{action: "confirm"|"split_appeal"|"merge_into"|"route"|"status_change"|"reopen", appeal_id?, target_incident_id?, department_id?, status?, actor_role, note?}`.
   - Sets `locked_by_human=true` on confirm/split/merge/route, recalculates `appeal_count` & `graph`, writes `incident_events` audit row, returns updated `IncidentDetail` (with `graph: {nodes, edges}`).
@@ -43,8 +44,8 @@
 - **Antigravity:** `STATE.md`, `TASK.md`, `data/` (`appeals.csv`, `departments.csv`, `kb_regulations.json`, `benchmark_gold.csv`), `backend/core/` (`schemas.py`, `privacy.py`, `normalizer.py`, `clusterer.py`, `llm_gateway.py`, `rag.py`, `evaluator.py`), `backend/requirements.txt`, QA & timed rehearsals.
 - **Codex:** `backend/db/`, `backend/api/`, `backend/main.py`, `backend/services/email_notifier.py`, `frontend/` — strictly per `TASK.md`.
 - **Task Sequence (1 Codex chat per task):**
-  - `T01` (P0): FastAPI + SQLite persistence + CSV import/export + actions + clarify.
-  - `T02` (P0): Next.js UI + Staff Triage Queue + React Flow Evidence Graph + Export → **1st timed 2-min rehearsal (Gemini OFF)**.
+  - `T01` (P0): ✅ DONE (`1fa22f5`) — FastAPI + SQLite WAL + CSV import/export + demo 5/350 + reset + actions + clarify.
+  - `T02` (P0): 🔄 IN PROGRESS — Next.js UI + Staff Triage Queue + React Flow Evidence Graph + Confirm/Split/Merge/Route + Export → **1st timed 2-min rehearsal (Gemini OFF)**.
   - `T03` (P1.1): Live `#002` clarification + Demo UComplex embedded widget (text/voice/photo + 2 RAG chips).
   - `T04` (P1.2): Official Email notifications (SMTP + Outbox) + accelerated SLA escalation + 3-role privacy switch.
   - `T05` (P1.3): Executive Dashboard + SQL AI Agent + Benchmark tab + Provider Switch (`Gemini ↔ Local`).
