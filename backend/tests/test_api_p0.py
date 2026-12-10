@@ -400,3 +400,148 @@ def test_smtp_delivery_is_logged_even_on_failure(client, monkeypatch, fails):
     assert "test-password" not in str(email)
     assert calls == [("smtp.example.org", 2525, 8), "starttls", "login", "send", "quit"]
     assert client.get("/api/notifications/outbox").json() == [email]
+
+
+def test_llm_settings_switches_without_exposing_credentials(client, monkeypatch):
+    cfg = get_gateway_config()
+    for field in ("base_url", "model", "api_key"):
+        monkeypatch.setattr(cfg, field, getattr(cfg, field))
+    monkeypatch.setattr(cfg, "api_key", "")
+    endpoint = "/api/settings/llm"
+    assert client.get(endpoint).json()["provider"] == "local_fallback"
+
+    response = client.post(endpoint, json={"provider": "gemini"})
+    assert response.json()["configured_provider"] == "gemini"
+    assert response.json()["provider"] == "local_fallback"
+
+    key = "test-gemini-secret"
+    response = client.post(endpoint, json={"provider": "gemini", "api_key": key})
+    assert response.status_code == 200
+    assert response.json() == {
+        "provider": "gemini",
+        "configured_provider": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "model": "gemini-2.5-flash",
+        "has_api_key": True,
+        "privacy_mode": "pii_redacted_cloud",
+    }
+    assert client.get(endpoint).json() == response.json()
+    assert key not in response.text
+
+    response = client.post(endpoint, json={"provider": "ollama", "model": "qwen2.5:7b"})
+    assert response.status_code == 200
+    assert response.json()["privacy_mode"] == "local_only"
+    assert response.json()["base_url"] == "http://localhost:11434/v1"
+    assert not response.json()["has_api_key"]
+    assert client.get("/api/health").json()["llm_mode"] == "ollama"
+    assert client.post(endpoint, json={"provider": "local_fallback"}).json()["provider"] == "local_fallback"
+    assert client.post(endpoint, json={"provider": "gemini"}).json()["provider"] == "gemini"
+
+    invalid = client.post(endpoint, json={"provider": "gemini", "base_url": f"https://host.invalid/{key}"})
+    assert invalid.status_code == 422
+    assert key not in invalid.text
+    changed = client.post(endpoint, json={"provider": "gemini", "base_url": "https://host.invalid/v1"})
+    assert changed.json()["provider"] == "local_fallback"
+    assert not changed.json()["has_api_key"]
+    assert client.post(endpoint, json={"provider": "invalid"}).status_code == 422
+
+
+def test_executive_analytics_and_offline_questions(client):
+    endpoint = "/api/analytics/executive"
+    empty = client.get(endpoint).json()
+    assert all(value == 0 for value in empty["totals"].values())
+    assert empty["by_category"] == empty["recurring"] == []
+
+    assert client.post("/api/import/csv", params={"use_demo": True, "demo_set": 5}).status_code == 200
+    upload(client, [
+        ("private-1", "2026-03-16T08:30:00", "Анонимная жалоба на сотрудника private@example.com",
+         "Иванов Иван Иванович", "", True)
+    ])
+    incidents = client.get("/api/incidents").json()
+    sensitive = next(item for item in incidents if item["is_sensitive_conflict"])
+    group = max(incidents, key=lambda item: item["appeal_count"])
+    action(client, group["id"], "confirm")
+    for item in (group, sensitive):
+        action(client, item["id"], "status_change", status="resolved")
+        action(client, item["id"], "reopen")
+    assert client.post(f"/api/incidents/{group['id']}/sla/simulate").status_code == 200
+
+    response = client.get(endpoint)
+    assert response.status_code == 200
+    data = response.json()
+    total = data["totals"]
+    assert total["total_appeals"] == 6
+    assert total["total_incidents"] == len(incidents)
+    assert total["reopened_incidents"] == 2
+    assert total["confirmed_incidents"] == 1
+    assert total["outbox_emails"] == total["sla_escalations"] == 1
+    for dimension in ("by_category", "by_department", "by_intent"):
+        assert sum(row["appeals"] for row in data[dimension]) == total["total_appeals"]
+    masked = "Чувствительное обращение (категория «Конфликт интересов»)"
+    assert any(row["title"] == masked for row in data["recurring"])
+    assert "private@example.com" not in response.text
+    assert "Иванов Иван Иванович" not in response.text
+
+    questions = {
+        "Какие проблемы повторились после Решено?": "reopen_count",
+        "Какие корпуса дают больше всего обращений?": "building",
+        "Нагрузка и критические проблемы по подразделениям": "department_name",
+        "Сравнить FAQ, задержки процессов и реальные сбои": "intent_type",
+        "Сколько эскалаций по SLA?": "metric",
+        "Какие есть CRITICAL?": "priority",
+        "Разбивка по категориям": "category",
+    }
+    for question, column in questions.items():
+        response = client.post("/api/analytics/ask", json={"question": question})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["question"] == question
+        assert result["llm_mode"] == "local_fallback"
+        assert result["answer_summary"]
+        assert result["sql"].startswith("SELECT") and result["sql"].endswith("LIMIT 25")
+        assert result["row_count"] == len(result["rows"]) <= 25
+        assert column in result["columns"]
+        assert "private@example.com" not in response.text
+        assert "Иванов Иван Иванович" not in response.text
+        if column == "reopen_count":
+            assert {row[0] for row in result["rows"]} == {group["id"], sensitive["id"]}
+            assert any(row[1] == masked for row in result["rows"])
+        if column == "metric":
+            assert ["sla_escalation", 1] in result["rows"]
+            assert ["email_sla_breach", 1] in result["rows"]
+    assert client.post("/api/analytics/ask", json={"question": "  x "}).status_code == 422
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE incidents SET status = 'resolved'",
+    "SELECT 1; DELETE FROM incidents",
+    "SELECT 1 -- comment",
+    "SELECT /* comment */ 1",
+    "PRAGMA table_info(appeals)",
+    "SELECT raw_text FROM appeals",
+    'SELECT "redacted_text" FROM appeals',
+    "SELECT a.[text] FROM appeals a",
+    "SELECT clarification_answer FROM appeals",
+    "SELECT body, recipient FROM notifications_outbox",
+    "SELECT load_extension('extension')",
+])
+def test_sql_validator_rejects_unsafe_queries(sql):
+    from backend.services.sql_agent import validate_sql
+
+    with pytest.raises(ValueError):
+        validate_sql(sql)
+
+
+def test_sql_limit_and_column_authorizer(client):
+    from backend.services import sql_agent
+
+    assert sql_agent.validate_sql("SELECT 1") == "SELECT 1\nLIMIT 25"
+    assert sql_agent.validate_sql("SELECT 1 LIMIT 100") == "SELECT 1\nLIMIT 25"
+    assert sql_agent.validate_sql("SELECT 1 LIMIT 5") == "SELECT 1\nLIMIT 5"
+    db_path = client.app.state.repository.db.path
+    with sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True) as db:
+        db.set_authorizer(sql_agent._authorize)
+        for sql in ("SELECT * FROM appeals", "SELECT * FROM incidents",
+                    "SELECT sql FROM sqlite_master", "SELECT subject FROM notifications_outbox"):
+            with pytest.raises(sqlite3.DatabaseError, match="prohibited"):
+                db.execute(sql_agent.validate_sql(sql))

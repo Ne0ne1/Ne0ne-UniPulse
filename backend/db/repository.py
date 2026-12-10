@@ -28,6 +28,7 @@ from backend.core.schemas import (
     RagSource,
     StaffActionRequest,
 )
+from backend.services import sql_agent
 from backend.services.email_notifier import (
     OutboxEmailOut,
     TriggerType,
@@ -301,6 +302,40 @@ class Repository:
     def departments(self):
         with self.db.transaction() as db:
             return _department_rows(db)
+
+    def executive_analytics(self):
+        with self.db.transaction() as db:
+            totals = db.execute(f"""
+                SELECT (SELECT COUNT(*) FROM appeals) AS total_appeals,
+                       COUNT(*) AS total_incidents,
+                       COUNT(*) FILTER (WHERE appeal_count > 1) AS grouped_incidents,
+                       COUNT(*) FILTER (WHERE is_safety_critical = 1) AS safety_critical_incidents,
+                       COUNT(*) FILTER (WHERE has_disputed_links) AS disputed_incidents,
+                       COUNT(*) FILTER (WHERE {sql_agent.REOPENED}) AS reopened_incidents,
+                       COUNT(*) FILTER (WHERE is_hypothesis = 0) AS confirmed_incidents,
+                       (SELECT COUNT(*) FROM notifications_outbox) AS outbox_emails,
+                       (SELECT COUNT(*) FROM incident_events WHERE event_type = 'sla_escalation')
+                           AS sla_escalations
+                {sql_agent.INCIDENTS}
+            """).fetchone()
+            recurring = f"""
+                SELECT id AS incident_id, incident_label AS title, category, priority, status,
+                       reopen_count, appeal_count
+                {sql_agent.INCIDENTS}
+                WHERE {sql_agent.REOPENED} OR appeal_count >= 3
+                ORDER BY reopen_count DESC, appeal_count DESC, id LIMIT 8
+            """
+            queries = {
+                "by_category": sql_agent.BY_CATEGORY,
+                "by_department": sql_agent.BY_DEPARTMENT,
+                "by_building": sql_agent.BY_BUILDING + " LIMIT 8",
+                "by_intent": sql_agent.BY_INTENT,
+                "recurring": recurring,
+            }
+            return {"totals": dict(totals)} | {
+                name: [dict(row) for row in db.execute(query)]
+                for name, query in queries.items()
+            }
 
     def reset_incidents(self):
         with self.db.transaction(write=True) as db:

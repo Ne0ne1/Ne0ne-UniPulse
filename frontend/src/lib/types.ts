@@ -242,3 +242,74 @@ export interface Health {
   status: "ok";
   llm_mode: LLMMode;
 }
+
+export interface LLMSettings {
+  provider: LLMMode;
+  configured_provider: LLMMode;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  privacy_mode: "local_only" | "pii_redacted_cloud";
+}
+
+interface AnalyticsCounts {
+  incidents: number;
+  appeals: number;
+}
+
+export interface ExecutiveAnalytics {
+  totals: {
+    total_appeals: number;
+    total_incidents: number;
+    grouped_incidents: number;
+    safety_critical_incidents: number;
+    disputed_incidents: number;
+    reopened_incidents: number;
+    confirmed_incidents: number;
+    outbox_emails: number;
+    sla_escalations: number;
+  };
+  by_category: (AnalyticsCounts & { category: string })[];
+  by_department: (AnalyticsCounts & { department_id: string; department_name: string; critical: number })[];
+  by_building: (AnalyticsCounts & { building: string; critical: number })[];
+  by_intent: (AnalyticsCounts & { intent_type: IntentType })[];
+  recurring: {
+    incident_id: number;
+    title: string;
+    category: string;
+    priority: PriorityLevel;
+    status: IncidentStatus;
+    reopen_count: number;
+    appeal_count: number;
+  }[];
+}
+
+export interface AnalyticsAnswer {
+  question: string;
+  answer_summary: string;
+  sql: string;
+  columns: string[];
+  rows: (string | number | null)[][];
+  row_count: number;
+  llm_mode: LLMMode;
+}
+
+export interface BenchmarkResult {
+  dataset_size: number;
+  expected_groups: number;
+  predicted_groups: number;
+  category_accuracy: number;
+  pairwise_f1: number;
+  pairwise_precision: number;
+  pairwise_recall: number;
+  routing_accuracy: number;
+  safety_recall: number;
+  time_saved_percent: number;
+  estimated_manual_minutes: number;
+  estimated_assisted_minutes: number;
+  processing_seconds: number;
+  false_merges: number;
+  missed_links: number;
+  llm_mode: LLMMode;
+  hard_cases_summary: { case: string; passed: boolean }[];
+}

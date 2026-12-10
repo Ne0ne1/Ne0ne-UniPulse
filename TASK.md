@@ -2,68 +2,88 @@
 
 > Overwritten in place for every new task. Never duplicate into `TASK_01.md`, `TASK_02.md`, etc.
 
-- **Task ID:** T04 (P1.2: Official Email SMTP+Outbox + Accelerated SLA Escalation + 3-Role Privacy Switch)
+- **Task ID:** T05 (FINAL P1.3: Executive Dashboard + SQL AI Agent + Benchmark Tab + LLM Provider Switch)
 - **Recommended Reasoning Effort:** `medium`
-- **Status:** `READY_FOR_CODEX`
+- **Status:** `DONE`
 
 ## Objective
-Implement P1.2 governance & institutional notification features for **UniPulse ЧГУ**:
-1. **Official Email Notifications (SMTP + Outbox Preview, NO Telegram):** Depersonalized official email alerts sent via SMTP when configured (`SMTP_HOST/PORT/USER/PASS/FROM`, `NOTIFY_TEST_EMAIL`) and ALWAYS persisted to SQLite `notifications_outbox` (`sent_smtp` or `outbox_demo` offline fallback).
-2. **Accelerated SLA Escalation Simulation:** 1-click SLA breach simulation on an incident that escalates priority, records `sla_escalation` in audit history, and dispatches an escalation email into the Outbox.
-3. **3-Role Privacy Switch (`Студент` | `Сотрудник` | `Руководство`):** Wired to existing `GET /api/incidents/{id}?role=student|staff|executive`, clearly demonstrating privacy-by-design (e.g., hiding anonymous/sensitive conflict texts from `Руководство`, hiding other users' appeals from `Студент`).
+Complete the final **P1.3** management & verification suite for **UniPulse ЧГУ**:
+1. **Executive Dashboard (`Дашборд и ИИ-Аналитик`)** with `recharts` analytics (categories, departments, buildings, intent split, recurring/reopened incidents) + a safe **Read-Only SQL AI Agent** (*«Какие проблемы повторились после Решено?»*) that works 100% offline and shows the executed SQL + table.
+2. **Benchmark Tab (`Бенчмарк`)** wired to existing `GET /api/benchmark/run` showing real Precision, Recall, F1, Safety Recall, Routing Accuracy, False Merges, Time Saved, and Hard Cases pass/fail table.
+3. **LLM Provider Switch (`Локальный ИИ` ↔ `Gemini` ↔ `Ollama`)** wired to `backend.core.llm_gateway.get_gateway_config()`, demonstrating zero vendor lock-in and data sovereignty right from the header.
 
 ## Allowed Scope (Files / Folders Codex May Touch)
-- `backend/services/email_notifier.py` (create `backend/services/__init__.py` + `email_notifier.py`)
-- `backend/db/database.py`
-- `backend/db/repository.py`
+- `backend/services/sql_agent.py` (create)
 - `backend/api/routes.py`
+- `backend/db/repository.py`
 - `backend/tests/test_api_p0.py`
-- `frontend/**`
+- `frontend/**` (may install `recharts` in `frontend/package.json`)
 - **DO NOT touch** `backend/core/**`, `data/**`, `STATE.md`, `AGENTS.md`, or `.gitignore`.
 - **ZERO extra `.md` files:** Never create any new `.md` file anywhere in the repository.
 
 ## Backend Requirements
-1. **SQLite Schema (`backend/db/database.py`):**
-   - Add table `notifications_outbox`:
-     `id INTEGER PRIMARY KEY, incident_id INTEGER NOT NULL REFERENCES incidents(id), channel TEXT NOT NULL DEFAULT 'email', recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, error_message TEXT, trigger_type TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))` + index on `(incident_id, id)`.
-   - Clear `notifications_outbox` inside `Repository.reset_incidents()` before deleting `incidents`.
-2. **Depersonalized Email Service (`backend/services/email_notifier.py`):**
-   - Build clean Russian official email `subject` & `body` strictly WITHOUT any raw appeal texts, student names, emails, or phone numbers! Include only: incident `#id`, priority, category, depersonalized title (for `is_sensitive_conflict`, use generic `"Чувствительное обращение (категория «Конфликт интересов»)"`), location (`building`/`room`), appeal count, recommended department, recommended action, trigger note (e.g. SLA breach), and link `http://localhost:3000/?incident={id}`.
-   - Read env vars from `.env.example`: `SMTP_HOST`, `SMTP_PORT` (default `587`), `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` (default `unipulse-demo@chesu.local`), `NOTIFY_TEST_EMAIL`.
-   - If `SMTP_USER` and `SMTP_PASS` are non-empty and recipient is present: try `smtplib.SMTP(host, port, timeout=8)` with `starttls()` + `login()` + `send_message()`. On success return `status="sent_smtp"`. On exception do NOT crash — return `status="failed"` (with `error_message`) so the UI still shows the email in Outbox!
-   - If `SMTP_USER` or `SMTP_PASS` is empty (default offline mode): return `status="outbox_demo"` with zero network calls.
-3. **Endpoints (`backend/api/routes.py` + `backend/db/repository.py`):**
-   - `POST /api/incidents/{id}/notify` → payload `{recipient?: str, trigger_type: "manual"|"route"|"escalate"|"sla_breach" = "manual", note?: str}` → resolves recipient (`recipient` > `NOTIFY_TEST_EMAIL` > department `escalation_contact` > `"dekanat-demo@chesu.local"`), sends/records email, writes `notify_email` audit event, returns `OutboxEmailOut`.
-   - `GET /api/notifications/outbox?incident_id=<optional>` → returns `list[OutboxEmailOut]` (`id, incident_id, incident_title, channel, recipient, subject, body, status, error_message, trigger_type, created_at`) ordered by `id DESC`.
-   - `POST /api/incidents/{id}/sla/simulate` → escalates priority one tier (`low→medium→high→critical`), sets `needs_human_review=True`, writes `sla_escalation` audit event, dispatches escalation email to `escalation_contact` / `NOTIFY_TEST_EMAIL`, returns `{incident: IncidentDetail, notification: OutboxEmailOut, sla_note: str}`.
-   - Also auto-log an outbox email (`trigger_type="route"` / `"escalate"`) when `action == "route"` or `action == "escalate"` runs in `Repository.action(...)` (safe offline because `outbox_demo` is pure SQLite).
+1. **LLM Provider Settings (`backend/api/routes.py`):**
+   - `GET /api/settings/llm` → returns `get_gateway_config().to_public_dict()` (`{provider, configured_provider, base_url, model, has_api_key, privacy_mode}`). Never exposes raw `api_key`.
+   - `POST /api/settings/llm` → payload `{provider: LLMMode, base_url?: str, model?: str, api_key?: str}` → calls `get_gateway_config().update(...)` and returns `to_public_dict()`.
+2. **Executive Analytics (`GET /api/analytics/executive`):**
+   - Aggregated read-only SQLite queries (ZERO raw appeal text or PII!):
+     - `totals`: `{total_appeals, total_incidents, grouped_incidents, safety_critical_incidents, disputed_incidents, reopened_incidents, confirmed_incidents, outbox_emails, sla_escalations}`
+     - `by_category`: `[{category, incidents, appeals}]`
+     - `by_department`: `[{department_id, department_name, incidents, appeals, critical}]`
+     - `by_building`: `[{building, incidents, appeals, critical}]` (non-empty buildings, top 8)
+     - `by_intent`: `[{intent_type, incidents, appeals}]`
+     - `recurring`: list of top active incidents with `reopen_count > 0` or `appeal_count >= 3` (use depersonalized title `Чувствительное обращение (категория «Конфликт интересов»)` if `is_sensitive_conflict`!).
+3. **Read-Only SQL AI Agent (`backend/services/sql_agent.py` + `POST /api/analytics/ask`):**
+   - Payload: `{question: str (min 3 chars)}`.
+   - **Strict safety guard:**
+     - Opens SQLite in read-only URI mode (`sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)`).
+     - Validates SQL strictly: must be a single `SELECT` statement (`^\s*SELECT\b`), no `;`, no comments (`--`, `/*`), no write/DDL/pragma keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `REPLACE`, `ATTACH`, `PRAGMA`, `VACUUM`), and MUST NOT reference private text columns (`raw_text`, `redacted_text`, `clarification_answer`, `appeals.text`, `body`, `recipient`). Always enforces `LIMIT 25`.
+   - **100% Offline Deterministic NL→SQL Router (with optional LLM enhancement when non-local):**
+     - Supports rector/executive questions reliably offline:
+       1. Reopened / repeated after Resolved (*«повторились» / «после решено» / «переоткрыт»*) → queries `incidents` where `reopen_count > 0 OR status = 'reopened'` (with safe title fallback for sensitive conflicts).
+       2. Buildings / rooms hotspots (*«корпус» / «аудитор» / «где больше»*) → `GROUP BY building` ordered by appeals DESC.
+       3. Departments load & criticals (*«подразделен» / «служб» / «нагрузк»*) → `GROUP BY recommended_department_name`.
+       4. FAQ vs process delays vs incidents (*«faq» / «справк» / «задержк» / «тип»*) → `GROUP BY intent_type`.
+       5. SLA / escalations / emails (*«sla» / «эскалац» / «просроч» / «письм»*) → `notifications_outbox` / `incident_events` aggregated counts by incident/trigger.
+       6. Critical / safety (*«критич» / «безопасн» / «critical»*) → `priority = 'critical' OR is_safety_critical = 1`.
+       7. Default fallback → aggregated summary `GROUP BY category`.
+     - Returns `{question, answer_summary, sql, columns, rows, row_count, llm_mode}`.
 4. **Tests (`backend/tests/test_api_p0.py`):**
-   - Add pytest coverage verifying: depersonalization (no PII or raw confidential text leaks into Outbox email subject/body!), `POST /api/incidents/{id}/notify`, `GET /api/notifications/outbox`, `POST /api/incidents/{id}/sla/simulate`, and `reset_incidents()` clearing outbox.
+   - Cover `GET/POST /api/settings/llm`, `GET /api/analytics/executive`, and `POST /api/analytics/ask` (including testing a reopened incident answering *"Какие проблемы повторились после Решено?"*, and verifying unsafe SQL validator rejects write/private-column queries).
 
 ## Frontend Requirements (`frontend/**`)
-Keep all existing T01–T03 workflows and authentic mobile-first `Демо UComplex` untouched & working!
-1. **3-Role Privacy Switch (`Студент` | `Сотрудник` | `Руководство`):**
-   - Add a sleek segmented role switch in the Staff Workspace (top bar of workspace): `Сотрудник` (default) | `Руководство` | `Студент`.
-   - Pass `role` to `GET /api/incidents/{id}?role=<role>` (update `api.incident(id, role, signal)`).
-   - Display a clear privacy banner at the top of `IncidentCard` whenever `detail.role_notice` is present (and show an indicator in `Руководство` mode explaining that anonymous/sensitive conflict texts are hidden by backend, and in `Студент` mode that only status & category summary are shown).
-   - Disable/hide staff-only mutation actions (`Подтвердить`, `Маршрутизировать`, `Объединить`, `Отделить`, `Email`, `SLA`) when viewing as `Руководство` or `Студент` so the role boundary is unmistakable!
-2. **Official Email & Accelerated SLA Controls (`IncidentCard`, in `staff` role):**
-   - **`Уведомить (Email)`** button → opens a compact modal with optional recipient input (pre-filled from department `escalation_contact` or default demo email), optional note, clear privacy notice *«Персональные данные и тексты обращений не включаются в письмо»*, submits `POST /api/incidents/{id}/notify`, shows toast + option to open Outbox!
-   - **`Симуляция SLA`** button → calls `POST /api/incidents/{id}/sla/simulate`, immediately updates `detail` (priority escalated, audit log updated), KPI strip, queue, and Outbox count, with a toast explaining the accelerated SLA escalation + link to inspect the generated escalation email!
-3. **Outbox Preview Modal (`Журнал Email` button with live badge count in the workspace toolbar):**
-   - Fetches `GET /api/notifications/outbox` and displays all official outgoing emails newest-first: status badge (`Отправлено SMTP` in mint / `Демо Outbox` in petrol-surface / `Ошибка SMTP` in amber), `trigger_type` label (`Маршрутизация`, `Эскалация SLA`, `Ручная отправка`), recipient, subject, full depersonalized email body preview, timestamp, and `Открыть проблему →` jump button.
-4. **Update `frontend/src/lib/labels.ts`:** Add Russian event labels for `notify_email` and `sla_escalation` so the Audit Trail displays them cleanly.
+Keep all existing T01–T04 features (Staff Queue, React Flow Graph, 3-Role Privacy, Email Outbox, SLA Simulation, Mobile-First Demo UComplex) intact and working!
+1. **Install `recharts`** in `frontend/` and keep zero lint/build errors.
+2. **4-Tab Header Navigation (`brand-header`):**
+   - `Очередь проблем` | `Демо UComplex` (with disputed badge) | `Дашборд` | `Бенчмарк`.
+   - Make the active **mode pill** in the right side of the header clickable (`Локальный ИИ` / `Gemini` / `Ollama`) to open the **LLM Provider Switch Modal** (`GET/POST /api/settings/llm`):
+     - Lets the user switch between `Локальный ИИ (офлайн)`, `Gemini (Google AI Studio)`, and `Локальная Ollama (контур ЧГУ)`, shows privacy badge (`100% локально` vs `Облако без ПДн`), optional API key input for Gemini, and updates header status immediately!
+3. **Tab 3 — Executive Dashboard + SQL AI Agent (`frontend/src/components/executive-dashboard.tsx`):**
+   - Compact KPI row from `/api/analytics/executive` + 1-click button to load `Демо 350` if DB is empty.
+   - 2–3 crisp **Recharts** charts in UniPulse ЧГУ palette (`#0B262B`, `#0F8A7E`, `#57B8D7`, `#D9A74A`, `#B91C1C`):
+     - BarChart: **Обращения и проблемы по категориям**
+     - BarChart: **Нагрузка на подразделения ЧГУ**
+     - Clean breakdown card: **Проблемные корпуса** + **Типы обращений (`Инцидент` / `FAQ` / `Задержка процесса` / `Предложение`)**
+   - **SQL ИИ-Аналитик для руководства (`POST /api/analytics/ask`):**
+     - 4 preset chips (`Какие проблемы повторились после Решено?`, `Какие корпуса дают больше всего обращений?`, `Сравнить FAQ, задержки процессов и реальные сбои`, `Нагрузка и критические проблемы по подразделениям`) + free-text input + `Спросить`.
+     - Displays `answer_summary`, clean responsive results table (`columns`/`rows`), `llm_mode` badge, and collapsible **`Показать read-only SQL`** block.
+4. **Tab 4 — Benchmark View (`frontend/src/components/benchmark-view.tsx`):**
+   - Fetches `GET /api/benchmark/run` on open + `Перезапустить проверку` button.
+   - Displays prominent metric cards: **Pairwise F1**, **Precision**, **Recall**, **Точность маршрутизации**, **Safety Recall**, **Экономия времени (%)** (with manual vs assisted minutes + processing seconds), **False Merges**, **Missed Links**.
+   - Displays **Сложные контрольные кейсы (`hard_cases_summary`)** table with clear green `Пройден` / crimson `Не пройден` badges.
 
 ## Acceptance Criteria
-- `.venv/bin/python -m pytest -v backend/tests/` passes all existing + new T04 tests.
-- `cd frontend && npm run lint` and `cd frontend && npm run build` (or `--webpack` if sandbox blocks Turbopack port) exit with code 0.
-- Switching roles on a sensitive/anonymous appeal (e.g. from `Демо 350`) visibly hides raw text in `Руководство` and hides appeals/graph in `Студент`.
-- Clicking `Симуляция SLA` or `Уведомить (Email)` creates a depersonalized official email visible immediately in `Журнал Email (Outbox)`.
+- `.venv/bin/python -m pytest -v backend/tests/` passes all tests (15 existing + new T05 tests).
+- `cd frontend && npm run lint` and `cd frontend && npm run build` (or `-- --webpack` if sandbox blocks Turbopack) pass with zero errors.
+- Live browser verification with FastAPI (`:8000`) + Next.js (`:3000`):
+  - `Дашборд` renders Recharts charts on `Демо 350`, SQL AI Agent answers *«Какие проблемы повторились после Решено?»* with verifiable read-only SQL & table.
+  - `Бенчмарк` displays real Precision/Recall/F1, Time Saved, and Hard Cases (all passed).
+  - Provider Switch modal switches `Локальный ИИ ↔ Ollama ↔ Gemini` cleanly without errors.
 - Zero files touched outside Allowed Scope; zero new `.md` files created.
 
 ## Handoff (Codex Updates Only This Section — Max 5 Bullets)
-- T04 implemented. SQLite Outbox records manual, route, escalation and simulated SLA emails, including offline and SMTP failure statuses.
-- Workspace privacy previews, staff notification controls and Email journal are wired to the API. Free-form notes stay in staff audit history.
-- Browser smoke passed for all three roles, email preview, SLA audit, incident deep links and the mobile UComplex #002 clarification.
-- Verify with `.venv/bin/python -m pytest -v backend/tests/` (15 passed) and `cd frontend && npm run lint && npm run build` (passed).
-- SMTP success and failure were tested with a stub. Live delivery requires configured credentials and a test mailbox.
+- T05 реализована в Allowed Scope. Дашборд, бенчмарк и настройки провайдера подключены к API.
+- SQL-аналитик выбирает запрос локально. SQLite открывается в `mode=ro`, доступ к столбцам ограничен, выдача до 25 строк. Для проблем используются обезличенные подписи.
+- Проверки прошли. `.venv/bin/python -m pytest -v backend/tests/` (29 тестов), `cd frontend && npm run lint`, `cd frontend && npm run build -- --webpack`.
+- Safari на отдельной SQLite-базе. Демо 350, графики, переоткрытие через очередь и одна строка в SQL-ответе. Бенчмарк F1 94,6%, 5/5 контрольных кейсов.
+- Переключение Ollama, выбор Gemini с резервным локальным режимом и возврат в офлайн проверены в Safari. Активация Gemini с тестовым ключом покрыта API-тестом. Инференс Gemini/Ollama не проверялся.

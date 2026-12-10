@@ -3,7 +3,7 @@
 > Updated **in place** by Antigravity. Keep compact (< 120 lines). Never create extra `.md` files.
 
 ## Status & Deadlines
-- **Phase:** T03 DONE & committed (`a89120b`, 11/11 pytest + build + lint green, mobile-first Demo UComplex verified) → Ready for T04 (P1.2 Email SMTP+Outbox, SLA Escalation, 3-Role Privacy)
+- **Phase:** ALL MILESTONES DONE (T01–T05, 29/29 pytest + lint + Turbopack build green) → READY FOR 5-MINUTE LIVE DEFENSE!
 - **Deadline:** 12 Dec 2026, 09:00 (~39h left; 5-minute live defense on localhost)
 - **Hardware:** MacBook Air 16 GB RAM | Python 3.13.5 | Node v24.22.2
 - **API & Notifications:** Free Gemini API Key (Google AI Studio) + deterministic local offline fallback (works with Gemini OFF!) + optional Ollama + official **Email notifications (SMTP + Outbox log, NO Telegram)**
@@ -41,6 +41,10 @@
   - `POST /api/incidents/{id}/notify` → `{recipient?, trigger_type?, note?}` → depersonalized official Email (real SMTP when `SMTP_USER`+`SMTP_PASS` set, else `outbox_demo` in SQLite `notifications_outbox`), returns `OutboxEmailOut`.
   - `GET /api/notifications/outbox?incident_id=` → returns `list[OutboxEmailOut]` (newest first).
   - `POST /api/incidents/{id}/sla/simulate` → simulates SLA breach, escalates priority + `needs_human_review=true`, writes `sla_escalation` audit event, dispatches depersonalized escalation email, returns `{incident: IncidentDetail, notification: OutboxEmailOut, sla_note: str}`.
+- **Executive Analytics, SQL AI Agent & LLM Provider Endpoints (T05):**
+  - `GET /api/settings/llm` & `POST /api/settings/llm` → reads/updates `backend.core.llm_gateway.get_gateway_config()` (`local_fallback` / `gemini` / `ollama`, never returns raw `api_key`).
+  - `GET /api/analytics/executive` → aggregated dashboard metrics (categories, departments, top buildings, intents, recurring/reopened incidents, SLA/outbox counts — zero raw appeal texts).
+  - `POST /api/analytics/ask` → read-only SQL AI Agent (`{question}` → `{question, answer_summary, sql, columns, rows, llm_mode, row_count}`), strictly `SELECT`-only against read-only SQLite, never queries raw appeal texts, works 100% offline.
 - **Error Envelope (all endpoints):** `{"error": {"code": "VALIDATION_ERROR|NOT_FOUND|CONFLICT|LLM_FALLBACK", "message": str, "details": dict}}`.
 
 ## Tech Stack & Brand Palette
@@ -55,5 +59,5 @@
   - `T01` (P0): ✅ DONE (`1fa22f5`) — FastAPI + SQLite WAL + CSV import/export + demo 5/350 + reset + actions + clarify.
   - `T02` (P0): ✅ DONE (`1de2e67`) — Next.js UI + Staff Triage Queue + React Flow Evidence Graph + Confirm/Split/Merge/Route + Export.
   - `T03` (P1.1): ✅ DONE (`a89120b`) — Live `#002` clarification + authentic mobile-first Demo UComplex portal + embedded UniPulse widget (text/voice/photo + 2 RAG chips).
-  - `T04` (P1.2): 🔄 IN PROGRESS — Official Email notifications (SMTP + Outbox preview) + accelerated SLA escalation + 3-role privacy switch (`student|staff|executive`).
-  - `T05` (P1.3): Executive Dashboard + SQL AI Agent + Benchmark tab + Provider Switch (`Gemini ↔ Local`).
+  - `T04` (P1.2): ✅ DONE (`ea27eb1`) — Official Email notifications (SMTP + Outbox preview) + accelerated SLA escalation + 3-role privacy switch (`student|staff|executive`).
+  - `T05` (P1.3): ✅ DONE — Executive Dashboard (`recharts`) + Read-only SQL AI Agent + Benchmark tab (`F1 94.6%`, 5/5 hard cases) + LLM Provider Switch (`Gemini ↔ Ollama ↔ Local`).

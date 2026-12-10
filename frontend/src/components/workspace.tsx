@@ -8,12 +8,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errorMessage, type ImportSource, type IncidentAction } from "@/lib/api";
 import { modeLabels } from "@/lib/labels";
 import type {
-  AnalyticsSummary, DepartmentIn, DisputedAppeal, Health, IncidentDetail, IncidentFilters,
+  AnalyticsSummary, DepartmentIn, DisputedAppeal, Health, IncidentDetail, IncidentFilters, LLMSettings,
   IncidentSummary, NotifyRequest, OutboxEmail, PrivacyRole,
 } from "@/lib/types";
+import { BenchmarkView } from "./benchmark-view";
 import { emailStatuses, OutboxDialog } from "./email-dialogs";
+import { ExecutiveDashboard } from "./executive-dashboard";
 import { ImportBar } from "./import-bar";
 import { IncidentCard } from "./incident-card";
+import { LlmSettingsDialog } from "./llm-settings-dialog";
 import { Modal } from "./modal";
 import { Queue, type QuickFilter } from "./queue";
 import { UComplexDemo } from "./ucomplex-demo";
@@ -66,7 +69,7 @@ const actionMessages: Record<IncidentAction["action"], string> = {
 };
 
 export function Workspace({ initialIncidentId }: { initialIncidentId: number | null }) {
-  const [view, setView] = useState<"staff" | "ucomplex">("staff");
+  const [view, setView] = useState<"staff" | "ucomplex" | "dashboard" | "benchmark">("staff");
   const [role, setRole] = useState<PrivacyRole>("staff");
   const [disputed, setDisputed] = useState<DisputedAppeal[]>();
   const [disputedError, setDisputedError] = useState("");
@@ -76,6 +79,8 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
   const [overview, setOverview] = useState<Overview | null>(null);
   const [overviewError, setOverviewError] = useState("");
   const [health, setHealth] = useState<Health | null>();
+  const [llmSettingsOpen, setLlmSettingsOpen] = useState(false);
+  const [llmSettings, setLlmSettings] = useState<LLMSettings>();
   const [filters, setFilters] = useState<IncidentFilters>({});
   const [quick, setQuick] = useState<QuickFilter>("all");
   const [search, setSearch] = useState("");
@@ -353,6 +358,7 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
   }
 
   const pageError = overviewError || queueFilterError;
+  const provider = llmSettings?.provider ?? health?.llm_mode;
   return (
     <>
       <header className="brand-header">
@@ -363,17 +369,24 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
           </div>
           <nav className="brand-tabs" aria-label="Режим работы">
             <button type="button" aria-pressed={view === "staff"} disabled={Boolean(busy) || demoBusy}
-              onClick={() => { setView("staff"); setNotice(null); }}>Рабочее место сотрудника</button>
+              onClick={() => { setView("staff"); setNotice(null); }}>Очередь проблем</button>
             <button type="button" aria-pressed={view === "ucomplex"} disabled={Boolean(busy) || demoBusy}
               onClick={() => { setView("ucomplex"); setNotice(null); }}>Демо UComplex
               {pendingCount > 0 && <span className="brand-tab-count" aria-label={`Активных уточнений: ${pendingCount}`}>{pendingCount}</span>}
             </button>
+            <button type="button" aria-pressed={view === "dashboard"} disabled={Boolean(busy) || demoBusy}
+              onClick={() => { setView("dashboard"); setNotice(null); }}>Дашборд</button>
+            <button type="button" aria-pressed={view === "benchmark"} disabled={Boolean(busy) || demoBusy}
+              onClick={() => { setView("benchmark"); setNotice(null); }}>Бенчмарк</button>
           </nav>
           <div className="brand-status" aria-live="polite">
             <span className="api-pill" data-state={health?.status ?? (health === null ? "offline" : "pending")}>
               <span /> {health ? "API OK" : health === null ? "API недоступен" : "Проверка API"}
             </span>
-            {health && <span className="mode-pill"><Radio size={15} /> {modeLabels[health.llm_mode]}</span>}
+            <button type="button" className="mode-pill" aria-haspopup="dialog"
+              onClick={() => setLlmSettingsOpen(true)} disabled={Boolean(busy) || demoBusy}>
+              <Radio size={15} /> {provider ? modeLabels[provider] : "Провайдер ИИ"}
+            </button>
           </div>
         </div>
       </header>
@@ -385,7 +398,10 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
             setRole("staff");
             openIncident(id, currentDetail);
           }} />
-      ) : <main className="frame main-content">
+      ) : view === "dashboard" ? (
+        <ExecutiveDashboard revision={revision} importing={Boolean(busy)}
+          onImportDemo={() => void importCsv({ demo: 350 })} />
+      ) : view === "benchmark" ? <BenchmarkView /> : <main className="frame main-content">
         <div className="workspace-title">
           <div>
             <h1>Рабочее место сотрудника</h1>
@@ -490,6 +506,10 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
       {view === "staff" && role === "staff" && outboxDialog && (
         <OutboxDialog emails={outbox} initialEmailId={outboxDialog.emailId} error={outboxError}
           onRetry={refresh} onClose={() => setOutboxDialog(undefined)} onOpenIncident={openIncident} />
+      )}
+
+      {llmSettingsOpen && (
+        <LlmSettingsDialog onClose={() => setLlmSettingsOpen(false)} onUpdate={setLlmSettings} />
       )}
 
       {resetOpen && (

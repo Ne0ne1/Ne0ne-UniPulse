@@ -4,8 +4,11 @@ import csv
 import io
 import json
 from datetime import datetime
+from threading import Lock
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from pydantic import BaseModel, StringConstraints, ValidationError
@@ -25,14 +28,18 @@ from backend.core.schemas import (
     IncidentStatus,
     IncidentSummary,
     IntentType,
+    LLMMode,
     PriorityLevel,
     RagSource,
     StaffActionRequest,
 )
 from backend.db.repository import AppealIntakeResult, DisputedAppeal, Repository, WorkflowError
+from backend.services import sql_agent
 from backend.services.email_notifier import OutboxEmailOut, TriggerType
 
 router = APIRouter(prefix="/api")
+_settings_lock = Lock()
+_provider_profiles = WeakKeyDictionary()
 
 
 def repository(request: Request) -> Repository:
@@ -61,6 +68,17 @@ class SlaSimulationOut(BaseModel):
     incident: IncidentDetail
     notification: OutboxEmailOut
     sla_note: str
+
+
+class LLMSettingsRequest(BaseModel):
+    provider: LLMMode
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
+class AnalyticsQuestion(BaseModel):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=1000)]
 
 
 def _csv_rows(content: bytes, required: set[str]):
@@ -122,6 +140,47 @@ def _parse_departments(content: bytes):
 @router.get("/health")
 def health():
     return {"status": "ok", "llm_mode": get_gateway_config().active_mode()}
+
+
+def _endpoint_origin(url: str):
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme in {"http", "https"} and parts.hostname and not parts.username
+                and parts.password is None and not parts.query and not parts.fragment):
+            return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        pass
+    raise WorkflowError(422, "VALIDATION_ERROR", "Укажите адрес API без учётных данных.", field="base_url")
+
+
+@router.get("/settings/llm")
+def llm_settings():
+    with _settings_lock:
+        return get_gateway_config().to_public_dict()
+
+
+@router.post("/settings/llm")
+def update_llm_settings(payload: LLMSettingsRequest):
+    with _settings_lock:
+        config = get_gateway_config()
+        profiles = _provider_profiles.setdefault(config, {})
+        current_provider = config.provider
+        # A key supplied through the environment may be present even in offline mode.
+        if current_provider == "local_fallback" and config.api_key:
+            profiles.setdefault("gemini", (config.base_url, config.model, config.api_key))
+        profiles[current_provider] = (config.base_url, config.model, config.api_key)
+        saved_url, saved_model, saved_key = profiles.get(payload.provider, (None, None, ""))
+        base_url = payload.base_url or saved_url
+        api_key = saved_key if payload.api_key is None else payload.api_key
+        if payload.base_url is not None:
+            origin = _endpoint_origin(payload.base_url)
+            if payload.api_key is None and saved_key and origin != _endpoint_origin(saved_url):
+                api_key = ""
+        model = payload.model if payload.model is not None else saved_model
+        for secret in filter(None, (api_key, config.api_key, saved_key)):
+            if secret in (base_url or "") or secret in (model or ""):
+                raise WorkflowError(422, "VALIDATION_ERROR", "Ключ API должен быть указан отдельно.", field="api_key")
+        return config.update(provider=payload.provider, base_url=base_url, model=model, api_key=api_key)
 
 
 @router.get("/departments")
@@ -280,6 +339,16 @@ def analytics_summary(repo: Repo):
         "by_intent_type": counts("intent_type"),
         "by_department": counts("recommended_department_id"),
     }
+
+
+@router.get("/analytics/executive")
+def executive_analytics(repo: Repo):
+    return repo.executive_analytics()
+
+
+@router.post("/analytics/ask")
+def ask_analytics(payload: AnalyticsQuestion, repo: Repo):
+    return sql_agent.ask(repo.db.path, payload.question)
 
 
 @router.get("/benchmark/run")
