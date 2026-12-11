@@ -270,7 +270,7 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
             <button type="button" aria-pressed={view === "dashboard"} disabled={Boolean(busy)}
               onClick={() => { setView("dashboard"); setNotice(null); }}>Ректорат</button>
           </nav>
-          <Link className="brand-link" href="/ucomplex">UComplex (iPhone) ↗</Link>
+          <Link className="brand-link" href="/ucomplex">UComplex ЧГУ ↗</Link>
         </div>
       </header>
 

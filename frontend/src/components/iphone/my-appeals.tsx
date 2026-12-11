@@ -1,15 +1,10 @@
-import { ArrowUpRight, Check, ChevronDown, CircleHelp, ClipboardList, Clock3, Mail, MapPin, RefreshCw, Send, Sparkles, Users } from "lucide-react";
+import { Check, ChevronDown, CircleHelp, ClipboardList, Clock3, Mail, MapPin, RefreshCw, Send, Sparkles, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { priorityLabels } from "@/lib/labels";
 import type { DisputedAppeal } from "@/lib/types";
 import type { ClarificationReceipt, StudentIncident } from "./mobile-api";
 import { place, statuses } from "./mobile-content";
 import type { TrackedAppeal } from "./mobile-session";
-
-const quickAnswers = [
-  "Остальные сайты открывались, не работал только UComplex",
-  "Другие сайты тоже не открывались, пропал Wi-Fi",
-];
 
 const verdicts: Record<ClarificationReceipt["action"], string> = {
   split_to_new: "Выделено в отдельный инцидент",
@@ -23,41 +18,33 @@ export interface ClarifiedAppeal {
   result: ClarificationReceipt;
 }
 
-function Conversation({ item, sent, busy, onClarify, onFocus }: {
+function Conversation({ item, sent, busy, onClarify }: {
   item: DisputedAppeal;
   sent?: ClarifiedAppeal;
   busy: boolean;
   onClarify: (item: DisputedAppeal, answer: string) => void;
-  onFocus?: (id: number, externalId: string) => void;
 }) {
   const [answer, setAnswer] = useState("");
   const result = sent?.result;
   const stillDisputed = result?.disputed;
-  const networkQuestion = /ucomplex|wi-fi|другие сайты/i.test(`${item.text} ${item.clarification_question ?? ""}`);
-  const confirmedNetwork = result?.action === "keep" && result.departmentId === "D12" && networkQuestion && !stillDisputed;
 
   return (
     <article className="um-card um-chat">
       <div className="um-chat-head">
         <span className="um-banner-icon"><Sparkles size={19} /></span>
         <div><h3>UniPulse ИИ</h3><span title={item.external_id}>Обращение {shortId(item.external_id)}</span></div>
-        {onFocus && <button type="button" className="um-square" aria-label="Показать связь на графе" disabled={busy}
-          onClick={() => onFocus(result?.incidentId ?? item.incident_id, item.external_id)}><ArrowUpRight size={17} /></button>}
       </div>
       <p className="um-chat-bubble um-chat-user">{item.text}</p>
       <p className="um-chat-bubble">{item.clarification_question ?? item.disputed_reason ?? "Что ещё важно знать об этой проблеме?"}</p>
       {sent && result && <>
         <p className="um-chat-bubble um-chat-user">{sent.answer}</p>
         <div className="um-chat-bubble um-verdict" role="status">
-          <strong><Check size={16} /> {confirmedNetwork ? "Подтверждён сетевой сбой" : verdicts[result.action]}
+          <strong><Check size={16} /> {verdicts[result.action]}
             {result.departmentId && ` · ${result.departmentId}`}</strong>
           <p>{result.explanation}</p>
         </div>
       </>}
       {(!sent || stillDisputed) && <>
-        {networkQuestion && <div className="um-quick-replies">
-          {quickAnswers.map((choice) => <button key={choice} type="button" className="um-secondary" disabled={busy} onClick={() => onClarify(item, choice)}>{choice}</button>)}
-        </div>}
         <form className="um-chat-form" onSubmit={(event) => {
           event.preventDefault();
           if (!busy && answer.trim().length >= 2) onClarify(item, answer.trim());
@@ -119,13 +106,12 @@ function Timeline({ item, expanded, detail, loading, error, disabled, onToggle, 
   );
 }
 
-export function MyAppeals({ items, disputed, clarified, error, busy, selfServed, selected, detail, statusLoading, statusError, onRefresh, onSelect, onClarify, onFocus, onCompose }: {
+export function MyAppeals({ items, disputed, clarified, error, busy, selected, detail, statusLoading, statusError, onRefresh, onSelect, onClarify, onCompose }: {
   items: TrackedAppeal[];
   disputed: DisputedAppeal[] | undefined;
   clarified: ClarifiedAppeal[];
   error: string;
   busy: boolean;
-  selfServed: number;
   selected: number | null;
   detail?: StudentIncident;
   statusLoading: boolean;
@@ -133,7 +119,6 @@ export function MyAppeals({ items, disputed, clarified, error, busy, selfServed,
   onRefresh: () => void;
   onSelect: (item: TrackedAppeal) => void;
   onClarify: (item: DisputedAppeal, answer: string) => void;
-  onFocus?: (id: number, externalId: string) => void;
   onCompose: () => void;
 }) {
   const trackedSection = useRef<HTMLDivElement>(null);
@@ -166,11 +151,10 @@ export function MyAppeals({ items, disputed, clarified, error, busy, selfServed,
         <Mail size={14} aria-hidden="true" />
         <span>Уведомления о статусе и запросы уточнений автоматически отправляются на вашу почту.</span>
       </p>
-      {selfServed > 0 && <p className="um-inline-status" role="status"><Check size={15} /> Решено без заявки: {selfServed}</p>}
       {error && <p className="um-error" role="alert">{error}</p>}
       {conversations.size > 0 && <h3 className="um-section-title"><CircleHelp size={17} /> Уточнения от ИИ</h3>}
       {[...conversations.values()].map((item) => <Conversation key={item.appeal_id}
-        item={item} sent={sentById.get(item.appeal_id)} busy={busy} onClarify={onClarify} onFocus={onFocus} />)}
+        item={item} sent={sentById.get(item.appeal_id)} busy={busy} onClarify={onClarify} />)}
       {items.length > 0 && <div className="um-tracking" ref={trackedSection}>
         <h3 className="um-section-title">Отправленные в этой сессии</h3>
         {items.map((item) => <Timeline key={item.external_id} item={item} expanded={item === selectedItem} detail={item === selectedItem ? detail : undefined}
@@ -180,7 +164,7 @@ export function MyAppeals({ items, disputed, clarified, error, busy, selfServed,
       {!items.length && !conversations.size && <div className="um-card um-empty">
         <span className="um-banner-icon"><ClipboardList size={24} /></span>
         <h3>Здесь появятся ваши заявки</h3>
-        <p>Отправьте обращение или подтвердите проблему в «Пульсе», чтобы следить за статусом.</p>
+        <p>Отправьте обращение, чтобы следить за статусом.</p>
         <button type="button" className="um-primary" disabled={busy} onClick={onCompose}>Сообщить о проблеме</button>
       </div>}
     </section>

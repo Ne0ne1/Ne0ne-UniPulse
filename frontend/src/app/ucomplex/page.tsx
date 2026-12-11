@@ -1,19 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { UComplexDemo } from "@/components/ucomplex-demo";
 import { api, errorMessage } from "@/lib/api";
 import type { DisputedAppeal } from "@/lib/types";
 
 export default function UComplexPage() {
-  const router = useRouter();
   const [disputed, setDisputed] = useState<DisputedAppeal[]>();
   const [disputedError, setDisputedError] = useState("");
   const [revision, setRevision] = useState(0);
-  const [selfServed, setSelfServed] = useState(0);
-  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let controller: AbortController | undefined;
@@ -39,24 +35,18 @@ export default function UComplexPage() {
   }, [revision]);
 
   return (
-    <>
+    <div className="uc-route">
       <header className="standalone-bar">
         <div className="frame standalone-bar-content">
           <strong>UComplex · ЧГУ им. А. А. Кадырова</strong>
           <Link href="/" className="text-button">Дашборд ЧГУ →</Link>
         </div>
       </header>
-      <div aria-busy={busy}>
-        <UComplexDemo
-          disputed={disputed}
-          disputedError={disputedError}
-          selfServed={selfServed}
-          onSelfServed={() => setSelfServed((count) => count + 1)}
-          onBusyChange={setBusy}
-          onRefresh={() => setRevision((value) => value + 1)}
-          onOpenIncident={(id) => router.push(`/?incident=${id}`)}
-        />
-      </div>
-    </>
+      <UComplexDemo
+        disputed={disputed}
+        disputedError={disputedError}
+        onRefresh={() => setRevision((value) => value + 1)}
+      />
+    </div>
   );
 }

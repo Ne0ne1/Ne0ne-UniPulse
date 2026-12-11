@@ -1,17 +1,14 @@
-import { ArrowRight, ArrowUp, Check, Mail, MapPin, Mic, Paperclip, Plus, ShieldAlert, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, Mic, Paperclip, Square, X } from "lucide-react";
 import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
-import type { AppealPreview, AuthorRole } from "./mobile-api";
-import { place } from "./mobile-content";
 
 export interface Draft {
   text: string;
-  building: string;
   anonymous: boolean;
   photo: { name: string; url: string } | null;
 }
 
-export const emptyDraft: Draft = { text: "", building: "", anonymous: false, photo: null };
+export const emptyDraft: Draft = { text: "", anonymous: false, photo: null };
 
 type SpeechInput = {
   lang: string;
@@ -44,6 +41,7 @@ function VoiceButton({ disabled, onTranscript, onVoice, onUnavailable }: {
       input.onend = input.onerror = input.onresult = null;
       input.abort();
     }
+    recognition.current = null;
     onVoice(false);
   }, [onVoice]);
 
@@ -54,9 +52,8 @@ function VoiceButton({ disabled, onTranscript, onVoice, onUnavailable }: {
 
   function toggle() {
     onUnavailable("");
-    if (listening) {
-      recognition.current?.stop();
-      setActive(false);
+    if (recognition.current) {
+      recognition.current.stop();
       return;
     }
     const browser = window as SpeechWindow;
@@ -71,14 +68,17 @@ function VoiceButton({ disabled, onTranscript, onVoice, onUnavailable }: {
     input.lang = "ru-RU";
     input.interimResults = false;
     input.onresult = ({ results }) => {
+      if (recognition.current !== input) return;
       const transcript = Array.from(results, (result) => result[0]?.transcript ?? "").join(" ").trim();
       if (transcript) onTranscript(transcript);
     };
     input.onend = () => {
+      if (recognition.current !== input) return;
       recognition.current = null;
       setActive(false);
     };
     input.onerror = () => {
+      if (recognition.current !== input) return;
       recognition.current = null;
       setActive(false);
       onUnavailable("Не удалось получить доступ к микрофону.");
@@ -108,114 +108,29 @@ function VoiceButton({ disabled, onTranscript, onVoice, onUnavailable }: {
   );
 }
 
-function AiPreview({ preview, busy, anonymous, matched, onJoin, onSolved }: {
-  preview: AppealPreview;
-  busy: boolean;
-  anonymous: boolean;
-  matched: boolean;
-  onJoin: (id: number) => void;
-  onSolved: () => void;
-}) {
-  const location = place(preview.room, preview.building);
-  const match = preview.matching_incident;
-  const hasGuidance = !preview.is_safety_critical && preview.rag_sources.length > 0;
-  const guidance = preview.rag_sources.filter((source) => source.source_type !== "past_incident");
-  const sources = guidance.length ? guidance : preview.rag_sources;
-
-  return (
-    <div className="um-ai" aria-live="polite">
-      <div className="um-chips">
-        <span className="um-chip">{preview.category}</span>
-        {location && <span className="um-chip"><MapPin size={13} /> {location}</span>}
-        {preview.recommended_department_name && (
-          <span className="um-chip um-chip-teal">→ {preview.recommended_department_name}</span>
-        )}
-      </div>
-      {preview.is_safety_critical && (
-        <div className="um-critical" role="alert">
-          <ShieldAlert size={20} />
-          <span>
-            <strong>Срочный сигнал безопасности</strong>
-            <small>После отправки уведомление мгновенно уйдёт на почту дежурной службы.</small>
-          </span>
-        </div>
-      )}
-      {match && (
-        <div className="um-subcard">
-          <strong>Мы уже знаем об этой проблеме · {match.appeal_count} обр.</strong>
-          <p>{match.title}</p>
-          {anonymous
-            ? <small>Для анонимной подачи нажмите кнопку отправки.</small>
-            : (
-              <button type="button" className="um-primary" disabled={busy || matched} onClick={() => onJoin(match.id)}>
-                <Plus size={16} /> {matched ? "Ваш сигнал учтён" : "Подтвердить (+1)"}
-              </button>
-            )}
-        </div>
-      )}
-      {hasGuidance && (
-        <div className="um-subcard um-guidance">
-          <strong><Sparkles size={16} /> Быстрый ответ из базы знаний ЧГУ</strong>
-          {sources.slice(0, 2).map((source) => (
-            <div key={source.doc_id} className="um-source">
-              {source.source_url?.startsWith("https://")
-                ? <a href={source.source_url} target="_blank" rel="noreferrer">{source.title} <ArrowRight size={12} /></a>
-                : <b>{source.title}</b>}
-              <p>{source.snippet}</p>
-            </div>
-          ))}
-          <button type="button" className="um-secondary" disabled={busy} onClick={onSolved}>
-            <Check size={16} /> Помогло, заявка не нужна
-          </button>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function Composer({
-  draft,
-  preview,
-  analyzing,
-  error,
-  busy,
-  listening,
-  joined,
-  onDraft,
-  onVoice,
-  onIntake,
-  onJoin,
-  onSolved,
+  draft, error, busy, listening, onDraft, onVoice, onIntake,
 }: {
   draft: Draft;
-  role: AuthorRole;
-  preview?: AppealPreview;
-  analyzing: boolean;
   error: string;
   busy: boolean;
   listening: boolean;
-  joined: ReadonlySet<number>;
   onDraft: (update: Partial<Draft>) => void;
   onVoice: (active: boolean) => void;
   onIntake: () => void;
-  onJoin: (id: number) => void;
-  onSolved: () => void;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [voiceNote, setVoiceNote] = useState("");
+  const [photoError, setPhotoError] = useState("");
   const locked = busy || listening;
-  const match = preview?.matching_incident;
-  const canSend = !locked && !analyzing && draft.text.trim().length >= 3;
+  const canSend = !locked && (draft.text.trim().length >= 3 || Boolean(draft.photo));
 
   return (
-    <section className="um-page">
-      <header className="um-page-head">
-        <div>
-          <span className="um-kicker"><Sparkles size={15} /> ИИ-помощник ЧГУ</span>
-          <h2>Сообщить о проблеме</h2>
-        </div>
-      </header>
-      <p className="um-intro">Напишите или надиктуйте своими словами — ИИ сам определит корпус, срочность и направит в нужную службу.</p>
+    <section className="um-page" aria-label="Новое обращение">
+      {voiceNote && <p className="um-inline-status" role="status">{voiceNote}</p>}
+      {photoError && <p className="um-error" role="alert">{photoError}</p>}
+      {error && <p className="um-error" role="alert">{error}</p>}
+      {busy && <p className="um-inline-status" role="status">Отправляем обращение…</p>}
 
       <form
         className="um-compose-clean"
@@ -244,7 +159,7 @@ export function Composer({
           <textarea
             value={draft.text}
             onChange={(event) => onDraft({ text: event.target.value })}
-            placeholder="Например: в аудитории 3-21 уже вторую пару не включается проектор…"
+            placeholder="Опишите проблему или задайте вопрос…"
             disabled={locked}
             rows={4}
             aria-label="Опишите проблему"
@@ -276,11 +191,16 @@ export function Composer({
                 hidden
                 onChange={(event) => {
                   const file = event.target.files?.[0];
-                  if (file) onDraft({ photo: { name: file.name, url: URL.createObjectURL(file) } });
                   event.target.value = "";
+                  if (!file) return;
+                  if (!file.type.startsWith("image/")) {
+                    setPhotoError("Выберите файл изображения.");
+                    return;
+                  }
+                  setPhotoError("");
+                  onDraft({ photo: { name: file.name, url: URL.createObjectURL(file) } });
                 }}
               />
-              {listening && <span className="um-listening-label">Слушаю…</span>}
             </div>
 
             <button
@@ -295,26 +215,8 @@ export function Composer({
           </div>
         </div>
 
-        {voiceNote && <p className="um-inline-status">{voiceNote}</p>}
-        {analyzing && <p className="um-inline-status" role="status"><Sparkles size={14} /> ИИ определяет службу…</p>}
-        {error && <p className="um-error" role="alert">{error}</p>}
-
-        {preview && (
-          <AiPreview
-            preview={preview}
-            busy={locked}
-            anonymous={draft.anonymous}
-            matched={Boolean(match && joined.has(match.id))}
-            onJoin={onJoin}
-            onSolved={onSolved}
-          />
-        )}
-
         <label className="um-switch">
-          <span>
-            <strong>Анонимно</strong>
-            <small>Скрыть ФИО в конфликтной ситуации</small>
-          </span>
+          <strong>Анонимно</strong>
           <input
             type="checkbox"
             role="switch"
@@ -324,10 +226,7 @@ export function Composer({
           />
         </label>
 
-        <p className="um-email-hint">
-          <Mail size={14} aria-hidden="true" />
-          <span>Уточнения и статус решения придут на вашу почту — держать UComplex открытым не нужно.</span>
-        </p>
+        <p className="uc-assistant-email">Уточнения и статус решения придут на вашу почту</p>
       </form>
     </section>
   );
