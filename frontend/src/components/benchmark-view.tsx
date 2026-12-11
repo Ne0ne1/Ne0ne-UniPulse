@@ -38,7 +38,9 @@ export function BenchmarkView() {
       <div className="workspace-title">
         <div>
           <h1>Бенчмарк</h1>
-          {result && <p>{result.dataset_size} обращений в контрольной выборке · {modeLabels[result.llm_mode]}</p>}
+          {result && <p>{result.dataset_size === 500
+            ? "Официальный эталонный набор · 500 синтетических обращений ЧГУ v2 (D01–D14)"
+            : `${result.dataset_size} обращений в контрольной выборке`} · {modeLabels[result.llm_mode]}</p>}
         </div>
         <button type="button" className="button" disabled={!current} onClick={() => setRun(run + 1)}>
           <RefreshCw size={16} /> Перезапустить проверку

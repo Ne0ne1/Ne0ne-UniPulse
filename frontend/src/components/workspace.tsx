@@ -1,25 +1,22 @@
 "use client";
 
 import {
-  Activity, AlertCircle, ArrowRight, CheckCircle2, Files, Layers3, Link2, LoaderCircle,
-  Network, Radio, RefreshCw, ShieldAlert, X,
+  Activity, AlertCircle, ArrowRight, CheckCircle2, LoaderCircle, Mail,
+  Radio, RefreshCw, X,
 } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, errorMessage, type ImportSource, type IncidentAction } from "@/lib/api";
+import { api, errorMessage, type IncidentAction } from "@/lib/api";
 import { modeLabels } from "@/lib/labels";
 import type {
-  AnalyticsSummary, DepartmentIn, DisputedAppeal, Health, IncidentDetail, IncidentFilters, LLMSettings,
-  IncidentSummary, NotifyRequest, OutboxEmail, PrivacyRole,
+  AnalyticsSummary, DepartmentIn, Health, IncidentDetail, IncidentFilters, LLMSettings,
+  IncidentSummary, NotifyRequest, OutboxEmail,
 } from "@/lib/types";
-import { BenchmarkView } from "./benchmark-view";
 import { emailStatuses, OutboxDialog } from "./email-dialogs";
 import { ExecutiveDashboard } from "./executive-dashboard";
-import { ImportBar } from "./import-bar";
 import { IncidentCard } from "./incident-card";
 import { LlmSettingsDialog } from "./llm-settings-dialog";
-import { Modal } from "./modal";
-import { Queue, type QuickFilter } from "./queue";
-import { UComplexDemo } from "./ucomplex-demo";
+import { isRecurring, Queue, type QueueFilter } from "./queue";
 
 type Overview = {
   incidents: IncidentSummary[];
@@ -34,28 +31,11 @@ type Notice = {
   emailId?: number;
 };
 
-const privacyRoles: Record<PrivacyRole, string> = {
-  staff: "Сотрудник",
-  executive: "Руководство",
-  student: "Студент",
-};
-
-const metrics = [
-  { key: "total_appeals", label: "Обращений", icon: Files },
-  { key: "total_incidents", label: "Инцидентов", icon: Activity },
-  { key: "grouped_incidents", label: "Групп >1", icon: Layers3 },
-  { key: "safety_critical_incidents", label: "CRITICAL", icon: ShieldAlert },
-  { key: "disputed_incidents", label: "Спорных связей", icon: Link2 },
-] as const;
-
-const quickQueries: Record<QuickFilter, IncidentFilters> = {
+const quickQueries: Record<QueueFilter, IncidentFilters> = {
   all: {},
-  groups: { only_groups: true },
   critical: { priority: "critical" },
   disputed: {},
-  faq: { intent_type: "faq" },
-  delay: { intent_type: "process_delay" },
-  suggestion: { intent_type: "suggestion" },
+  recurring: {},
 };
 
 const actionMessages: Record<IncidentAction["action"], string> = {
@@ -69,12 +49,8 @@ const actionMessages: Record<IncidentAction["action"], string> = {
 };
 
 export function Workspace({ initialIncidentId }: { initialIncidentId: number | null }) {
-  const [view, setView] = useState<"staff" | "ucomplex" | "dashboard" | "benchmark">("staff");
-  const [role, setRole] = useState<PrivacyRole>("staff");
-  const [disputed, setDisputed] = useState<DisputedAppeal[]>();
-  const [disputedError, setDisputedError] = useState("");
-  const [demoBusy, setDemoBusy] = useState(false);
-  const [selfServed, setSelfServed] = useState(0);
+  const [view, setView] = useState<"staff" | "dashboard">("staff");
+  const role = "staff" as const;
   const [revision, setRevision] = useState(0);
   const [overview, setOverview] = useState<Overview | null>(null);
   const [overviewError, setOverviewError] = useState("");
@@ -82,18 +58,17 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
   const [llmSettingsOpen, setLlmSettingsOpen] = useState(false);
   const [llmSettings, setLlmSettings] = useState<LLMSettings>();
   const [filters, setFilters] = useState<IncidentFilters>({});
-  const [quick, setQuick] = useState<QuickFilter>("all");
+  const [quick, setQuick] = useState<QueueFilter>("all");
   const [search, setSearch] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [filtered, setFiltered] = useState<{ key: string; items: IncidentSummary[] }>();
   const [filterError, setFilterError] = useState<{ key: string; message: string }>();
   const [selection, setSelection] = useState<number | null>(initialIncidentId);
-  const [detail, setDetail] = useState<{ id: number; role: PrivacyRole; data: IncidentDetail } | null>(null);
-  const [detailError, setDetailError] = useState<{ id: number; role: PrivacyRole; message: string }>();
+  const [detail, setDetail] = useState<{ id: number; data: IncidentDetail } | null>(null);
+  const [detailError, setDetailError] = useState<{ id: number; message: string }>();
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
-  const [resetOpen, setResetOpen] = useState(false);
   const [outbox, setOutbox] = useState<OutboxEmail[]>();
   const [outboxError, setOutboxError] = useState("");
   const [outboxDialog, setOutboxDialog] = useState<{ emailId?: number }>();
@@ -107,36 +82,17 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
   const queueFilterError = hasServerFilters && filterError?.key === queryKey ? filterError.message : "";
   const filterLoading = search.trim() !== searchQuery || (hasServerFilters && filtered?.key !== queryKey && !queueFilterError);
   const queue = hasServerFilters ? (filtered?.key === queryKey ? filtered.items : []) : allIncidents;
-  const items = quick === "disputed" ? queue.filter((item) => item.has_disputed_links) : queue;
+  const items = quick === "disputed" ? queue.filter((item) => item.has_disputed_links)
+    : quick === "recurring" ? queue.filter(isRecurring) : queue;
   const selectedId = selection ?? items[0]?.id ?? null;
-  const selectedDetail = detail?.id === selectedId && detail.role === role ? detail.data : null;
-  const selectedError = detailError?.id === selectedId && detailError.role === role ? detailError.message : "";
-  const pendingCount = disputed?.length ?? 0;
-
-  useEffect(() => {
-    let controller: AbortController | undefined;
-    function loadDisputed() {
-      controller?.abort();
-      controller = new AbortController();
-      const { signal } = controller;
-      void api.disputed(signal).then(
-        (items) => {
-          if (signal.aborted) return;
-          setDisputed(items);
-          setDisputedError("");
-        },
-        (error: unknown) => {
-          if (!signal.aborted) setDisputedError(errorMessage(error));
-        },
-      );
-    }
-    loadDisputed();
-    const timer = window.setInterval(loadDisputed, 5000);
-    return () => {
-      window.clearInterval(timer);
-      controller?.abort();
-    };
-  }, [revision, view]);
+  const selectedDetail = detail?.id === selectedId ? detail.data : null;
+  const selectedError = detailError?.id === selectedId ? detailError.message : "";
+  const summary = overview?.summary;
+  const metrics = [
+    { label: "Всего проблем", count: summary?.total_incidents, filter: "all" },
+    { label: "Срочные сейчас", count: summary && (summary.by_priority.critical ?? 0), filter: "critical" },
+    { label: "Повторные волны", count: summary && allIncidents.filter(isRecurring).length, filter: "recurring" },
+  ] as const;
 
   useEffect(() => {
     const timeout = window.setTimeout(() => setSearchQuery(search.trim()), 250);
@@ -206,24 +162,23 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
     void api.incident(selectedId, role, signal).then(
       (data) => {
         if (signal.aborted) return;
-        setDetail({ id: selectedId, role, data });
+        setDetail({ id: selectedId, data });
         setDetailError(undefined);
       },
       (error: unknown) => {
-        if (!signal.aborted) setDetailError({ id: selectedId, role, message: errorMessage(error) });
+        if (!signal.aborted) setDetailError({ id: selectedId, message: errorMessage(error) });
       },
     );
     return () => controller.abort();
-  }, [selectedId, role, revision]);
+  }, [selectedId, revision]);
 
   function refresh() {
     setRevision((value) => value + 1);
   }
 
-  function openIncident(id: number, currentDetail?: IncidentDetail) {
+  function openIncident(id: number) {
     setView("staff");
     setSelection(id);
-    if (currentDetail && role === "staff") setDetail({ id, role, data: currentDetail });
     setOutboxDialog(undefined);
     setFilters({});
     setQuick("all");
@@ -233,18 +188,6 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
     setActionError("");
     setDetailError(undefined);
     window.scrollTo(0, 0);
-  }
-
-  function switchRole(nextRole: PrivacyRole) {
-    if (nextRole === role) return;
-    setRole(nextRole);
-    setSelection(selectedId);
-    setNotice(null);
-    setActionError("");
-    setSearch("");
-    setSearchQuery("");
-    setFilters({});
-    setQuick("all");
   }
 
   async function perform(label: string, operationFn: () => Promise<Notice>): Promise<boolean> {
@@ -264,42 +207,15 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
     }
   }
 
-  function importCsv(source: ImportSource) {
-    return perform("Импортируем обращения…", async () => {
-      const result = await api.importCsv(source);
-      if (result.imported > 0) setSelection(null);
-      refresh();
-      return { message: `Импортировано: ${result.imported}, пропущено дублей: ${result.skipped_duplicates}, время: ${result.elapsed_ms} мс` };
-    });
-  }
-
-  function reset() {
-    setResetOpen(false);
-    return perform("Сбрасываем стенд…", async () => {
-      await api.reset();
-      setSelection(null);
-      setDetail(null);
-      setOverview(null);
-      setFiltered(undefined);
-      setOutbox([]);
-      setFilters({});
-      setQuick("all");
-      setSearch("");
-      setSearchQuery("");
-      refresh();
-      return { message: "Стенд сброшен. Подразделения и база знаний сохранены." };
-    });
-  }
-
   function staffAction(action: IncidentAction) {
-    if (role !== "staff" || !selectedDetail) return Promise.resolve(false);
+    if (!selectedDetail) return Promise.resolve(false);
     setActionError("");
     return perform("Обновляем карточку…", async () => {
       const updated = await api.action(selectedDetail.id, action).catch((error: unknown) => {
         setActionError(errorMessage(error));
         throw error;
       });
-      setDetail({ id: updated.id, role, data: updated });
+      setDetail({ id: updated.id, data: updated });
       setSelection(updated.id);
       setDetailError(undefined);
       refresh();
@@ -309,14 +225,11 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
   }
 
   function staffClarify(appealId: number, text: string) {
-    if (role !== "staff") return Promise.resolve(false);
     return perform("Пересчитываем связи…", async () => {
       const result = await api.clarify(appealId, { clarification_text: text, source: "staff_edit" });
-      setDetail({ id: result.updated_incident.id, role, data: result.updated_incident });
+      setDetail({ id: result.updated_incident.id, data: result.updated_incident });
       setSelection(result.updated_incident.id);
       setDetailError(undefined);
-      setDisputed((items) => items?.filter((item) => item.appeal_id !== appealId ||
-        result.updated_incident.appeals.some((appeal) => appeal.id === appealId && appeal.is_disputed)));
       refresh();
       document.getElementById("incident-title")?.scrollIntoView({ block: "start" });
       return { message: result.explanation, incidentId: result.created_incident?.id };
@@ -330,30 +243,14 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
   }
 
   function notify(payload: NotifyRequest) {
-    if (role !== "staff" || !selectedDetail) return Promise.resolve(false);
+    if (!selectedDetail) return Promise.resolve(false);
     setActionError("");
-    return perform("Регистрируем уведомление…", async () => {
+    return perform("Отправляем письмо…", async () => {
       const email = await api.notify(selectedDetail.id, payload).catch((error: unknown) => {
         setActionError(errorMessage(error));
         throw error;
       });
-      return { ...recordEmail(email), message: `${emailStatuses[email.status].label}. Письмо доступно в журнале.` };
-    });
-  }
-
-  function simulateSla() {
-    if (role !== "staff" || !selectedDetail || selectedId === null) return;
-    void perform("Моделируем нарушение SLA…", async () => {
-      const { incident, notification, sla_note } = await api.simulateSla(selectedDetail.id);
-      setDetail({ id: selectedId, role, data: incident });
-      return { ...recordEmail(notification), message: `${sla_note} ${emailStatuses[notification.status].label}.` };
-    });
-  }
-
-  function exportFile(format: "csv" | "json") {
-    return perform("Готовим файл…", async () => {
-      await api.exportIncidents(format);
-      return { message: `Файл ${format.toUpperCase()} выгружен.` };
+      return { ...recordEmail(email), message: `${emailStatuses[email.status].label}.` };
     });
   }
 
@@ -365,62 +262,47 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
         <div className="frame brand-content flex items-center justify-between">
           <div className="brand-lockup">
             <span className="brand-mark"><Activity size={26} strokeWidth={2.2} aria-hidden="true" /></span>
-            <div className="brand-name">UniPulse <span>ЧГУ</span><small>Цифровой пульс университета</small></div>
+            <div className="brand-name">UniPulse <span>ЧГУ</span></div>
           </div>
-          <nav className="brand-tabs" aria-label="Режим работы">
-            <button type="button" aria-pressed={view === "staff"} disabled={Boolean(busy) || demoBusy}
-              onClick={() => { setView("staff"); setNotice(null); }}>Очередь проблем</button>
-            <button type="button" aria-pressed={view === "ucomplex"} disabled={Boolean(busy) || demoBusy}
-              onClick={() => { setView("ucomplex"); setNotice(null); }}>Демо UComplex
-              {pendingCount > 0 && <span className="brand-tab-count" aria-label={`Активных уточнений: ${pendingCount}`}>{pendingCount}</span>}
-            </button>
-            <button type="button" aria-pressed={view === "dashboard"} disabled={Boolean(busy) || demoBusy}
-              onClick={() => { setView("dashboard"); setNotice(null); }}>Дашборд</button>
-            <button type="button" aria-pressed={view === "benchmark"} disabled={Boolean(busy) || demoBusy}
-              onClick={() => { setView("benchmark"); setNotice(null); }}>Бенчмарк</button>
+          <nav className="brand-tabs" aria-label="Разделы дашборда">
+            <button type="button" aria-pressed={view === "staff"} disabled={Boolean(busy)}
+              onClick={() => { setView("staff"); setNotice(null); }}>Службы и деканаты</button>
+            <button type="button" aria-pressed={view === "dashboard"} disabled={Boolean(busy)}
+              onClick={() => { setView("dashboard"); setNotice(null); }}>Ректорат</button>
           </nav>
-          <div className="brand-status" aria-live="polite">
-            <span className="api-pill" data-state={health?.status ?? (health === null ? "offline" : "pending")}>
-              <span /> {health ? "API OK" : health === null ? "API недоступен" : "Проверка API"}
-            </span>
-            <button type="button" className="mode-pill" aria-haspopup="dialog"
-              onClick={() => setLlmSettingsOpen(true)} disabled={Boolean(busy) || demoBusy}>
-              <Radio size={15} /> {provider ? modeLabels[provider] : "Провайдер ИИ"}
-            </button>
-          </div>
+          <Link className="brand-link" href="/ucomplex">UComplex (iPhone) ↗</Link>
         </div>
       </header>
 
-      {view === "ucomplex" ? (
-        <UComplexDemo disputed={disputed} disputedError={disputedError} selfServed={selfServed}
-          onSelfServed={() => setSelfServed((value) => value + 1)}
-          onBusyChange={setDemoBusy} onRefresh={refresh} onOpenIncident={(id, currentDetail) => {
-            setRole("staff");
-            openIncident(id, currentDetail);
-          }} />
-      ) : view === "dashboard" ? (
-        <ExecutiveDashboard revision={revision} importing={Boolean(busy)}
-          onImportDemo={() => void importCsv({ demo: 350 })} />
-      ) : view === "benchmark" ? <BenchmarkView /> : <main className="frame main-content">
-        <div className="workspace-title">
-          <div>
-            <h1>Рабочее место сотрудника</h1>
-            <p>Разбор обращений и маршрутизация проблем университета</p>
+      {view === "dashboard" ? (
+        <ExecutiveDashboard revision={revision} importing={Boolean(busy)} departments={overview?.departments ?? []} />
+      ) : <main className="frame main-content staff-workspace">
+        <div className="staff-bar">
+          <div className="staff-overview">
+            <h1>Службы и деканаты</h1>
+            <div className="staff-kpis" role="group" aria-label="Сводка и быстрые фильтры">
+              {metrics.map(({ label, count, filter }) => (
+                <button key={label} type="button" className={`kpi-pill kpi-${filter}`} disabled={Boolean(busy)}
+                  aria-pressed={filter === "all" ? undefined : quick === filter}
+                  title={filter === "all" ? "Показать все проблемы" : undefined}
+                  onClick={() => {
+                    setQuick(quick === filter ? "all" : filter);
+                    setSelection(null);
+                    setFilters({});
+                    setSearch("");
+                    setSearchQuery("");
+                  }}>
+                  {label}: <strong>{count ?? "—"}</strong>
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="privacy-switch" role="group" aria-label="Роль просмотра">
-            {(Object.keys(privacyRoles) as PrivacyRole[]).map((value) => (
-              <button type="button" key={value} aria-pressed={role === value} disabled={Boolean(busy)} onClick={() => switchRole(value)}>
-                {privacyRoles[value]}
-              </button>
-            ))}
+          <div className="staff-tools">
+            <button type="button" className="button" aria-haspopup="dialog" disabled={Boolean(busy)} onClick={() => setOutboxDialog({})}>
+              <Mail size={15} /> Письма ({outbox?.length ?? 0})
+            </button>
           </div>
         </div>
-
-        {role === "staff" && (
-          <ImportBar busy={Boolean(busy)} onImport={importCsv} onReset={() => setResetOpen(true)}
-            onExport={(format) => void exportFile(format)} emailCount={outbox?.length}
-            onOutbox={() => setOutboxDialog({})} />
-        )}
 
         {pageError && (
           <div className="error-bar" role="alert">
@@ -428,17 +310,6 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
             <button type="button" className="button" onClick={refresh}><RefreshCw size={15} /> Повторить</button>
           </div>
         )}
-
-        {role !== "student" && <ul className="metrics grid gap-3" aria-label="Сводка стенда">
-          {metrics.map(({ key, label, icon: Icon }) => (
-            <li className={`metric metric-${key}`} key={key}>
-              <span className="metric-icon"><Icon size={20} aria-hidden="true" /></span>
-              <div><span className="metric-label">{label}</span><strong>{overview
-                ? (key === "safety_critical_incidents" ? overview.summary.by_priority.critical ?? 0 : overview.summary[key])
-                : "—"}</strong></div>
-            </li>
-          ))}
-        </ul>}
 
         <div className="workspace-grid grid items-start gap-4">
           <Queue
@@ -459,7 +330,7 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
           />
           {selectedDetail ? (
             <IncidentCard
-              key={`${selectedDetail.id}:${role}`}
+              key={selectedDetail.id}
               detail={selectedDetail}
               role={role}
               departments={overview?.departments ?? []}
@@ -469,21 +340,29 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
               onAction={staffAction}
               onClarify={staffClarify}
               onNotify={notify}
-              onSla={simulateSla}
             />
           ) : (
             <section className="panel detail-placeholder" aria-labelledby="placeholder-title">
-              <div className="placeholder-icon"><Network size={41} strokeWidth={1.5} aria-hidden="true" /></div>
-              <h2 id="placeholder-title">{selectedError ? "Карточка недоступна" : selectedId !== null ? "Загрузка карточки…" : "Карточка проблемы"}</h2>
+              <h2 id="placeholder-title">{selectedError ? "Карточка недоступна" : selectedId !== null ? "Загрузка карточки…" : "Выберите проблему"}</h2>
               {selectedError ? (
                 <><p role="alert">{selectedError}</p><button className="button" type="button" onClick={refresh}><RefreshCw size={15} /> Повторить</button></>
               ) : selectedId === null ? (
-                <p>{allIncidents.length > 0 ? "Выберите проблему из очереди или измените фильтры." : "Загрузите CSV или запустите демо, чтобы увидеть обращения и связи между ними."}</p>
+                <p>Выберите обращение из списка слева, чтобы посмотреть детали и отправить уведомление ответственной службе.</p>
               ) : null}
             </section>
           )}
         </div>
       </main>}
+
+      <footer className="frame portal-footer">
+        <span className="muted">Чеченский государственный университет им. А. А. Кадырова · Локальный ИИ</span>
+        <div className="portal-tools">
+          <button type="button" className="text-button" aria-label={provider ? `Модель ИИ: ${modeLabels[provider]}` : "Модель ИИ"}
+            aria-haspopup="dialog" onClick={() => setLlmSettingsOpen(true)} disabled={Boolean(busy)}>
+            <Radio size={15} /> {provider ? modeLabels[provider] : "Локальный ИИ"}
+          </button>
+        </div>
+      </footer>
 
       {(busy || notice) && (
         <div className={`toast ${notice?.error ? "toast-error" : ""}`} role={notice?.error ? "alert" : "status"}>
@@ -491,37 +370,25 @@ export function Workspace({ initialIncidentId }: { initialIncidentId: number | n
           <span>{busy || notice?.message}</span>
           {notice?.incidentId !== undefined && (
             <button type="button" className="text-button" onClick={() => openIncident(notice.incidentId!)}>
-              Открыть новую проблему <ArrowRight size={15} />
+              Открыть проблему <ArrowRight size={15} />
             </button>
           )}
-          {role === "staff" && notice?.emailId !== undefined && (
+          {notice?.emailId !== undefined && (
             <button type="button" className="text-button" onClick={() => setOutboxDialog({ emailId: notice.emailId })}>
-              Открыть журнал <ArrowRight size={15} />
+              Посмотреть письмо <ArrowRight size={15} />
             </button>
           )}
           {!busy && <button type="button" className="icon-button" aria-label="Закрыть уведомление" onClick={() => setNotice(null)}><X size={16} /></button>}
         </div>
       )}
 
-      {view === "staff" && role === "staff" && outboxDialog && (
+      {view === "staff" && outboxDialog && (
         <OutboxDialog emails={outbox} initialEmailId={outboxDialog.emailId} error={outboxError}
           onRetry={refresh} onClose={() => setOutboxDialog(undefined)} onOpenIncident={openIncident} />
       )}
 
       {llmSettingsOpen && (
         <LlmSettingsDialog onClose={() => setLlmSettingsOpen(false)} onUpdate={setLlmSettings} />
-      )}
-
-      {resetOpen && (
-        <Modal title="Сбросить стенд" onClose={() => setResetOpen(false)}>
-          <div className="modal-form">
-            <p>Все обращения, карточки проблем и история действий будут удалены. Подразделения и база знаний сохранятся.</p>
-            <div className="modal-actions">
-              <button type="button" className="button" onClick={() => setResetOpen(false)}>Отмена</button>
-              <button type="button" className="button primary" onClick={() => void reset()}>Сбросить стенд</button>
-            </div>
-          </div>
-        </Modal>
       )}
     </>
   );

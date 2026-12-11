@@ -1,63 +1,40 @@
-# STATE.md — UniPulse ЧГУ (Single Source of Truth)
+# STATE.md — UniPulse ЧГУ (Single Source of Truth · v2 Official Upgrade)
 
 > Updated **in place** by Antigravity. Keep compact (< 120 lines). Never create extra `.md` files.
 
 ## Status & Deadlines
-- **Phase:** ALL MILESTONES DONE (T01–T05, 29/29 pytest + lint + Turbopack build green) → READY FOR 5-MINUTE LIVE DEFENSE!
-- **Deadline:** 12 Dec 2026, 09:00 (~39h left; 5-minute live defense on localhost)
-- **Hardware:** MacBook Air 16 GB RAM | Python 3.13.5 | Node v24.22.2
-- **API & Notifications:** Free Gemini API Key (Google AI Studio) + deterministic local offline fallback (works with Gemini OFF!) + optional Ollama + official **Email notifications (SMTP + Outbox log, NO Telegram)**
+- **Phase:** Post-Audit Upgrade (`v2.1` — 4 focused jury-criterion tasks `T09 → T10 → T11 → T12` after independent audit scored `70/100`).
+- **Deadline:** 12 Dec 2026, 09:00 (live defense on MacBook; jury asks live free-text appeals & analytics questions).
+- **Hardware:** MacBook Air 16 GB RAM | Python 3.13.5 | Node v24.22.2.
+- **API & Local-First AI:** Primary production story for ChSU (152-ФЗ) = **Local LLM on ChSU server via Ollama (`qwen2.5:3b` / `qwen2.5:7b`, auto-used for live edge-case appeals, summaries, and Rector NL-to-SQL)** + zero-hardcode deterministic/semantic local fallback (`local_fallback`, works when Ollama is OFF) + optional Gemini API + official **Email notifications (SMTP + Outbox log, NO Telegram)**.
+- **Product UX Architecture (Agreed v2.1):**
+  - **Two clean separate routes (no cluttered mega-header):**
+    1. **`/`** — Clean ChSU Staff & Rector Portal (Services `D01–D14` + Rector Dashboard; technical Benchmark moved to `/benchmark` or subtle footer link "Для жюри"). Minimal buttons (3 filters, 3 clear staff actions), Evidence Graph collapsed by default behind *"Показать схему связей ИИ"* (only on groups `>= 2`).
+    2. **`/ucomplex`** — Authentic **UComplex ChSU (`ucomplex.org`)** visual style inside iPhone 17 Pro (`393×852`) + optional outside-the-phone **Split-экран · Живой граф ИИ** toggle for live jury demo.
 
-## Product Vision & 5-Minute Winning Demo Flow
-**UniPulse («Цифровой пульс университета»)** for ЧГУ им. А. А. Кадырова — AI incident intelligence & management decision platform.
-1. **Min 0–2 (P0 Gate — 45 pts):** Upload unseen `appeals.csv` → hybrid AI groups `#001+#002+#003` (Room 305 network), keeps `#004` (projector) & `#005` (certificate) separate, separates *FAQ* vs *process delay*, flags single-appeal safety as `CRITICAL`, renders **Evidence Graph** (`React Flow`), lets staff **Confirm / Split / Merge / Route** with live recalculation & CSV/JSON export. **Must pass in < 2 min even with Gemini OFF!**
-2. **Min 2–3.5 (P1.1 Originality):** Disputed link `#002` (*"не открывается UComplex — неизвестно, работали ли другие сайты"*) → live clarification via **Demo UComplex** widget (or jury typing *"остальные сайты открывались"*) → live graph & justification update.
-3. **Min 3.5–4.5 (P1.2–P1.3):** Official **Email notification** (depersonalized SMTP + Outbox preview) + accelerated SLA escalation → **Executive Dashboard** + SQL AI Agent (*«Какие проблемы повторились после Решено?»*) → **Benchmark tab** (real Precision/Recall/F1 + time saved) + Privacy 3-role view & Provider Switch (`Gemini ↔ Local`).
+## Official ChSU v2 Data & Domain Truth (`data/`)
+- **`data/appeals.csv` (`appeals_v2.csv`):** 500 official synthetic appeals (`2026-11-24`..`2026-12-09`), columns: `appeal_id, created_at, author_role, channel, building, room, text, data_origin`. (`appeals_demo5.csv` = 5 real v2 rows `#001..#005` covering `3-21` Wi-Fi + disputed UComplex + `3-21` heating + `3-29` critical socket; `appeals_legacy.csv` preserved for backward compatibility).
+- **`data/departments.csv` (`departments_v2.csv`):** 14 official ChSU units **`D01..D14`** verified against `chesu.ru`, columns: `department_id, department_name, responsibilities, official_scope_summary, related_units, source_url, verification_note, verified_at, dataset_note`. `D09` is explicitly marked as **conditional route (`route_is_conditional=true`)**; co-executors (`related_department_ids`, e.g. `D13 + D05`, `D06 + D02`) are first-class.
+- **7 Official ChSU Objects (`backend/core/campus.py`):** `Учебный корпус №1, ул. А. Шерипова, 32` | `Учебный корпус №2, ул. А. Шерипова, 32` | `Учебный корпус, б-р Дудаева, 17` (hyphenated rooms `2-05`, `3-21`, `3-29`, `3-42`…) | `Общежитие, ул. Льва Яшина, 31` | `Столовая, б-р Дудаева, 17` | `Пищеблок, ул. Субры Кишиевой (Киевская), 33` | `Библиотека, ул. А. Шерипова, 32`.
+- **`data/kb_regulations.json`:** Official ChSU rules (`chesu.ru` links, certificate SLA = **5 working days**, EBS Lan remote access, D01–D14 routing, institutional memory of `02.12` Room `3-21` outage).
 
 ## Typed Integration Contract (`backend/core/schemas.py` → `backend/api` → `frontend`)
-- **Ownership boundary:** `backend/core/` = pure stateless computation (no DB writes). `backend/db/` + `backend/api/` = IDs, SQLite transactions, audit log (`incident_events`), manual-override locking.
-- **Core entrypoints:**
-  - `analyze_batch(appeals: list[AppealIn], departments: list[DepartmentIn], existing: list[IncidentSummary]) -> BatchAnalysisOut`
-  - `reevaluate_clarification(appeal: AppealIn, clarification_text: str, incident: IncidentDetail, departments: list[DepartmentIn]) -> ClarificationOut`
-  - `run_benchmark(gold_path: str, departments_path: str) -> BenchmarkOut`
-- **Core output schema (example `#001–#005`):**
-  - `IncidentDraft`: `{cluster_key, title, is_hypothesis: true, category, intent_type: "incident"|"faq"|"process_delay"|"suggestion", priority: "critical"|"high"|"medium"|"low", is_safety_critical, is_sensitive_conflict, confidence: 0..1, needs_human_review, summary, grouping_rationale, recommended_department_id, recommended_action, rag_sources: [...], links: [AppealLink]}`
-  - `AppealLink`: `{external_id, link_reason, similarity_score, is_disputed: bool, disputed_reason: str|None, clarification_question: str|None}` (e.g. `#002`: `is_disputed=true`, `disputed_reason="Совпали аудитория 305 и время (10 мин), но неизвестно, работали ли другие сайты"`, `clarification_question="В ауд. 305 не открывался только UComplex или другие сайты тоже?"`)
-- **Idempotent CSV Import (`POST /api/import/csv`) & Reset (`POST /api/demo/reset`):**
-  - Supports multipart `appeals_file` (+ optional `departments_file`) OR 1-click demo `?use_demo=true&demo_set=5|350` (`5` → `appeals_demo5.csv`, `350` → `appeals.csv`). `POST /api/demo/reset` clears incidents/appeals while preserving `departments` and `kb_docs`.
-  - Deduplication key: `external_id` (if present in CSV, e.g. `#001`) else `sha256(norm_text|timestamp|location)[:16]`.
-  - Re-import skips existing keys, never overwrites `locked_by_human=true` incidents, returns `{imported, skipped_duplicates, incidents_created, incidents_updated, pii_redacted_count, llm_mode, elapsed_ms}`.
-- **Staff Actions (`POST /api/incidents/{id}/actions`):**
-  - Payload: `{action: "confirm"|"split_appeal"|"merge_into"|"route"|"status_change"|"reopen", appeal_id?, target_incident_id?, department_id?, status?, actor_role, note?}`.
-  - Sets `locked_by_human=true` on confirm/split/merge/route, recalculates `appeal_count` & `graph`, writes `incident_events` audit row, returns updated `IncidentDetail` (with `graph: {nodes, edges}`).
-- **Clarify (`POST /api/appeals/{id}/clarify`):**
-  - Payload: `{clarification_text: str, source: "ucomplex_widget"|"staff_edit"}`.
-  - Appends clarification to appeal (preserving `appeal.id`), calls `core.reevaluate_clarification(...)`, applies transaction (updates link/justification OR splits into new incident if `action_suggested=="split_to_new"` while preserving locked fields), logs audit event, returns `{action_applied, updated_incident, created_incident?, graph}`.
-- **UComplex Widget & KB Endpoints (T03):**
-  - `GET /api/kb/suggest?q=<text>&limit=2` → returns `list[RagSource]` via `backend.core.rag.get_kb().search(q, top_k=limit)` for instant self-service chips while typing.
-  - `GET /api/appeals/disputed` → returns open disputed appeals (`[{appeal_id, external_id, incident_id, incident_title, text, disputed_reason, clarification_question}]`) so the Demo UComplex widget can prompt the student live.
-  - `POST /api/appeals/intake` → JSON `{text, building?, room?, is_anonymous?, source: "ucomplex_widget", attachment_name?}` → runs through `repo.import_appeals(...)` with auto-generated `external_id` (`#UC-...`) and returns `{external_id, incident_id, incident_title, category, priority, intent_type, status, is_safety_critical, rag_sources}`.
-- **Email Outbox & Accelerated SLA Endpoints (T04):**
-  - `POST /api/incidents/{id}/notify` → `{recipient?, trigger_type?, note?}` → depersonalized official Email (real SMTP when `SMTP_USER`+`SMTP_PASS` set, else `outbox_demo` in SQLite `notifications_outbox`), returns `OutboxEmailOut`.
-  - `GET /api/notifications/outbox?incident_id=` → returns `list[OutboxEmailOut]` (newest first).
-  - `POST /api/incidents/{id}/sla/simulate` → simulates SLA breach, escalates priority + `needs_human_review=true`, writes `sla_escalation` audit event, dispatches depersonalized escalation email, returns `{incident: IncidentDetail, notification: OutboxEmailOut, sla_note: str}`.
-- **Executive Analytics, SQL AI Agent & LLM Provider Endpoints (T05):**
-  - `GET /api/settings/llm` & `POST /api/settings/llm` → reads/updates `backend.core.llm_gateway.get_gateway_config()` (`local_fallback` / `gemini` / `ollama`, never returns raw `api_key`).
-  - `GET /api/analytics/executive` → aggregated dashboard metrics (categories, departments, top buildings, intents, recurring/reopened incidents, SLA/outbox counts — zero raw appeal texts).
-  - `POST /api/analytics/ask` → read-only SQL AI Agent (`{question}` → `{question, answer_summary, sql, columns, rows, llm_mode, row_count}`), strictly `SELECT`-only against read-only SQLite, never queries raw appeal texts, works 100% offline.
-- **Error Envelope (all endpoints):** `{"error": {"code": "VALIDATION_ERROR|NOT_FOUND|CONFLICT|LLM_FALLBACK", "message": str, "details": dict}}`.
+- **Ownership boundary:** `backend/core/` = pure stateless computation (`campus.py`, `normalizer.py`, `privacy.py`, `pipeline.py`, `rag.py`, `embeddings.py`, `llm_gateway.py`). `backend/db/` + `backend/api/` = SQLite WAL persistence, idempotent migrations, audit log, manual-override locking.
+- **Core entrypoints (`backend/core/pipeline.py`):**
+  - `parse_appeal_row(row)` & `parse_department_row(row)` → universal v2 + legacy CSV row parsers.
+  - `preview_appeal(appeal: AppealIn, departments: list[DepartmentIn]) -> AppealPreviewOut` (< 15 ms live preview while typing).
+  - `analyze_batch(appeals, departments, existing, use_llm) -> BatchAnalysisOut` (populates `related_department_ids`, `route_source_url`, `route_is_conditional`, `is_recurring_wave`, `recurrence_label`, and compact `EvidenceGraph` with `appeal_cluster` overflow node `+ ещё K однотипных обращений`).
+  - `reevaluate_clarification(...) -> ClarificationOut` & `run_benchmark(...) -> BenchmarkOut` (auto-runs 500-row `benchmark_gold_v2.csv`).
+- **v2 API Contract (`T06`):**
+  - `POST /api/import/csv`: accepts BOTH v2 CSV columns (`appeal_id/created_at/...`, `department_id/department_name/...`) AND legacy columns (`external_id/timestamp/text`, `id/name`), `;` or `,` delimiter, `demo_set="5"|"350"|"500"` (`350` & `500` both load `appeals.csv` 500 v2 rows). When `departments_file` is uploaded or DB has legacy non-`D01..D14` seed on reset, syncs `D01..D14`.
+  - `POST /api/appeals/preview`: `{text, building?, room?, author_role?}` → `AppealPreviewOut` + optional `matching_incident` (`{id, title, appeal_count, status, room, building}`) for live mobile composer chips & *"Уже известно (+1)"*.
+  - `GET /api/campus/pulse`: public depersonalized list of active mass incidents (`appeal_count >= 3`, non-sensitive) for the mobile Home screen.
+  - `POST /api/incidents/{id}/join`: `{author_role?, channel?: "mobile_form", comment?}` → adds a `+1` confirmation appeal directly to an active known incident in < 80 ms without re-clustering the entire DB, increments `appeal_count`, returns `AppealIntakeResult`.
+  - `POST /api/appeals/intake`: fast incremental intake (`author_role`, `channel="mobile_form"`, `building`, `room`, `is_anonymous`, `attachment_name`) — matches compatible open incident or creates new one rapidly without re-running LLM over 500 old rows.
+  - `GET /api/analytics/executive` & `POST /api/analytics/ask`: adds `by_day` (`2026-11-24..12-09`), `by_channel`, `by_author_role`, `top_rooms`, `recurring_waves`, recognizes all 7 official ChSU buildings in `sql_agent.py`, and answers live rector questions on rooms/waves/channels/conditional routes.
 
-## Tech Stack & Brand Palette
-- **Backend (`backend/`):** Python 3.13 + FastAPI + SQLite (WAL) + **FastEmbed** (`paraphrase-multilingual-MiniLM-L12-v2` ONNX + TF-IDF fallback) + **OpenAI Python SDK** (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` → Gemini / Ollama).
-- **Frontend (`frontend/`):** Next.js (App Router) + TypeScript + Tailwind CSS + shadcn/ui + **`@xyflow/react`** (Evidence Graph) + `recharts` + `lucide-react`.
-- **Official ЧГУ UniPulse Palette:** `#0B262B` (petrol), `#0F8A7E` (mint), `#F4F7F6` (canvas), `#E6F2EF` (cards), `#F6E4B4` (hypothesis/disputed banner).
-
-## Directory Ownership & Phased Roadmap
-- **Antigravity:** `STATE.md`, `TASK.md`, `data/` (`appeals.csv`, `departments.csv`, `kb_regulations.json`, `benchmark_gold.csv`), `backend/core/` (`schemas.py`, `privacy.py`, `normalizer.py`, `clusterer.py`, `llm_gateway.py`, `rag.py`, `evaluator.py`), `backend/requirements.txt`, QA & timed rehearsals.
-- **Codex:** `backend/db/`, `backend/api/`, `backend/main.py`, `backend/services/email_notifier.py`, `frontend/` — strictly per `TASK.md`.
-- **Task Sequence (1 Codex chat per task):**
-  - `T01` (P0): ✅ DONE (`1fa22f5`) — FastAPI + SQLite WAL + CSV import/export + demo 5/350 + reset + actions + clarify.
-  - `T02` (P0): ✅ DONE (`1de2e67`) — Next.js UI + Staff Triage Queue + React Flow Evidence Graph + Confirm/Split/Merge/Route + Export.
-  - `T03` (P1.1): ✅ DONE (`a89120b`) — Live `#002` clarification + authentic mobile-first Demo UComplex portal + embedded UniPulse widget (text/voice/photo + 2 RAG chips).
-  - `T04` (P1.2): ✅ DONE (`ea27eb1`) — Official Email notifications (SMTP + Outbox preview) + accelerated SLA escalation + 3-role privacy switch (`student|staff|executive`).
-  - `T05` (P1.3): ✅ DONE — Executive Dashboard (`recharts`) + Read-only SQL AI Agent + Benchmark tab (`F1 94.6%`, 5/5 hard cases) + LLM Provider Switch (`Gemini ↔ Ollama ↔ Local`).
+## Post-Audit Sequential Roadmap (1 Task = 1 Fresh Chat via `TASK.md`)
+- **`T09` (DONE ✅):** Generalized normalizer/campus (zero dataset hardcoding), fixed PII shield (`Фамилия Имя Отчество`, `И.О. Фамилия`, ChSU street preservation, zero false positives on short adjectives/abbreviations), safety negations & flood/boiling hazards, Ollama (`qwen2.5:7b` default) unknown-appeal classification, 62/62 pytest passed (`F1=0.990`, `routing=1.000`, `safety_recall=1.000`).
+- **`T10` (DONE ✅):** Clean `unipulse.db` legacy department pruning, live `priority`/`summary` recomputation on `intake`/`+1 join` + non-blocking Ollama on unknown intake, `campus_pulse` wave deduplication + `time_window_label`, role-safe `role=student` public ticket view, `/api/benchmark/run` on 500-row v2 gold set, real Ollama NL-to-SQL in read-only sandbox + rich offline router (72/72 pytest passed).
+- **`T11` (DONE ✅):** Split Next.js into `/` (clean Staff + Rector portal with 2 tabs, `Сотрудник`/`Руководство` role switch, 3 quick filters, 3 primary actions + overflow menu, collapsed-by-default group graph with `D01–D14` codes, aligned 1024px Rector Dashboard + `llm_mode` SQL badge), `/ucomplex`, and `/benchmark` (`tsc --noEmit`, `npm run build`, `npm run lint`, Playwright passed).
+- **`T12` (DONE ✅):** Restored authentic `ucomplex.org` layout inside iPhone 17 Pro (`393×852`) on `/ucomplex`, fixed double chevron on all `<select>` controls, added wave dates (`time_window_label`) in Campus Pulse, eliminated `role=staff` calls (`role=student` inside phone, `role=executive` only for outside-the-phone Split-graph), polished Split-graph responsive layout (`tsc --noEmit`, `npm run lint`, `npm run build`, Playwright passed).

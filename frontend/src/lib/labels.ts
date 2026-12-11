@@ -38,6 +38,21 @@ export const roleLabels: Record<ActorRole, string> = {
   system: "Система",
 };
 
+export const authorRoleLabels: Readonly<Partial<Record<string, string>>> = {
+  student: "Студент",
+  teacher: "Преподаватель",
+  staff: "Сотрудник",
+};
+
+export const channelLabels: Readonly<Partial<Record<string, string>>> = {
+  mobile_form: "Мобильный UComplex",
+  web_form: "Веб-форма",
+  email: "Эл. почта",
+  staff_intake: "Приём сотрудника",
+  ucomplex_widget: "Виджет UComplex",
+  csv: "Импорт CSV",
+};
+
 export const sourceLabels: Record<RagSource["source_type"], string> = {
   regulation: "Регламент",
   past_incident: "Прошлый инцидент",
@@ -59,6 +74,8 @@ export const eventLabels: Record<string, string> = {
   clarification: "Получено уточнение",
   clarify: "Получено уточнение",
   clarification_split: "Выделено после уточнения",
+  appeal_intake: "Добавлено обращение из UComplex",
+  appeal_joined: "Подтверждение актуальности (+1)",
 };
 
 export function percent(value: number) {

@@ -5,5 +5,6 @@ export default async function Home({ searchParams }: {
 }) {
   const { incident } = await searchParams;
   const id = typeof incident === "string" && /^[1-9]\d*$/.test(incident) ? Number(incident) : 0;
-  return <Workspace initialIncidentId={id && Number.isSafeInteger(id) ? id : null} />;
+  const initialIncidentId = id > 0 && Number.isSafeInteger(id) ? id : null;
+  return <Workspace key={initialIncidentId ?? "queue"} initialIncidentId={initialIncidentId} />;
 }

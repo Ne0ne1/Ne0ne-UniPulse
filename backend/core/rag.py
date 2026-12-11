@@ -58,6 +58,7 @@ class LocalKnowledgeBase:
                     snippet=snippet,
                     source_type=doc.get("source_type", "regulation"),
                     score=round(float(score), 3),
+                    source_url=str(doc.get("source_url", "")),
                     is_demo=bool(doc.get("is_demo", True)),
                 )
             )

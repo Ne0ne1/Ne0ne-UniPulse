@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from backend.core import pipeline
 from backend.core.normalizer import normalize_appeal
-from backend.core.privacy import redact_pii
+from backend.core.privacy import detect_sensitive_conflict, redact_pii
 from backend.core.schemas import (
     AppealDetail,
     AppealIn,
@@ -28,6 +28,7 @@ from backend.core.schemas import (
     RagSource,
     StaffActionRequest,
 )
+from backend.db.database import upsert_departments
 from backend.services import sql_agent
 from backend.services.email_notifier import (
     OutboxEmailOut,
@@ -72,6 +73,26 @@ class AppealIntakeResult(BaseModel):
     rag_sources: list[RagSource]
 
 
+class IncidentMatch(BaseModel):
+    id: int
+    title: str
+    appeal_count: int
+    status: IncidentStatus
+    building: str | None
+    room: str | None
+    recommended_department_id: str
+    recommended_department_name: str
+
+
+class CampusPulseItem(IncidentMatch):
+    category: str
+    priority: PriorityLevel
+    is_recurring_wave: bool
+    recurrence_label: str | None
+    updated_at: str
+    time_window_label: str = ""
+
+
 INCIDENT_QUERY = """
 SELECT i.*,
        (SELECT COUNT(*) FROM incident_appeals WHERE incident_id = i.id) AS appeal_count,
@@ -86,6 +107,8 @@ FROM incident_appeals l JOIN appeals a ON a.id = l.appeal_id
 WHERE l.incident_id = ? ORDER BY a.id
 """
 NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+PUBLIC_INCIDENT = "i.superseded_by IS NULL AND i.status <> 'resolved' AND i.is_sensitive_conflict = 0"
+PUBLIC_ORDER = "i.is_safety_critical DESC, i.is_recurring_wave DESC, appeal_count DESC, i.updated_at DESC, i.id DESC"
 PRIORITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 NEXT_PRIORITY = {"low": "medium", "medium": "high", "high": "critical", "critical": "critical"}
 OUTBOX_QUERY = """
@@ -134,6 +157,43 @@ def _incident(db, incident_id, *, include_superseded=False):
     return row
 
 
+def _recompute_incident_state(db, incident_id, *, has_new_disputed=False):
+    row = _incident(db, incident_id)
+    values = {"needs_human_review": True} if has_new_disputed else {}
+    if not row["locked_by_human"]:
+        count = row["appeal_count"]
+        intent = row["intent_type"]
+        recurring = row["is_recurring_wave"]
+        # Match the batch priority thresholds using the stored incident and link count.
+        if row["is_safety_critical"]:
+            priority = "critical"
+        elif row["is_sensitive_conflict"]:
+            priority = "high"
+        elif intent in {"faq", "suggestion"}:
+            priority = "medium" if count >= 8 else "low"
+        elif count >= 12 or (recurring and count >= 5):
+            priority = "critical"
+        elif count >= 4 or recurring:
+            priority = "high"
+        elif intent == "process_delay" or count >= 2:
+            priority = "medium"
+        else:
+            priority = "low"
+        values["priority"] = min(row["priority"], priority, key=PRIORITY_ORDER.get)
+
+        if count >= 2:
+            location = ", ".join(filter(None, (row["building"], f"помещение {row['room']}" if row["room"] else None)))
+            summary = f"Связанных обращений: {count}."
+            if location:
+                summary += f" Место: {location}."
+            if row["recurrence_label"]:
+                summary += f" {row['recurrence_label'].rstrip('.')}."
+            if row["is_safety_critical"]:
+                summary += " Требуется немедленная проверка."
+            values["summary"] = summary
+    _update_incident(db, incident_id, **values)
+
+
 def _members(db, incident_id):
     return db.execute(MEMBERS_QUERY, (incident_id,)).fetchall()
 
@@ -143,10 +203,84 @@ def _department_rows(db):
             for row in db.execute("SELECT data FROM departments ORDER BY rowid")]
 
 
+def _insert_appeal(db, appeal, normalized, *, inherited=None):
+    values = {
+        "dedup_key": normalized.dedup_key,
+        "external_id": normalized.external_id,
+        "timestamp": appeal.timestamp,
+        "text": appeal.text,
+        "redacted_text": normalized.redacted_text,
+        "pii_detected": json.dumps(normalized.pii_detected, ensure_ascii=False),
+        "building": normalized.building,
+        "room": normalized.room,
+        "category": normalized.category,
+        "intent_type": normalized.intent_type,
+        "source": appeal.source,
+        "author_role": appeal.author_role,
+        "channel": appeal.channel,
+        "data_origin": appeal.data_origin,
+        "is_anonymous": appeal.is_anonymous,
+        "is_safety_critical": normalized.is_safety_critical,
+        "is_sensitive_conflict": normalized.is_sensitive_conflict,
+    }
+    if inherited is not None:
+        for field in ("building", "room", "category", "intent_type"):
+            values[field] = inherited[field]
+    return _insert(db, "appeals", values)
+
+
+def _incident_fields(row):
+    return dict(row) | {"related_department_ids": json.loads(row["related_department_ids"])}
+
+
+def _public_fields(row):
+    # Staff titles can contain excerpts from individual appeals or LLM-generated text.
+    if row["is_safety_critical"]:
+        topic_title = "Угроза электробезопасности в помещении"
+    else:
+        topic_title = pipeline.TOPIC_TITLES.get(row["topic"], row["category"])
+    return dict(row) | {"title": topic_title}
+
+
+def _matching_incident(db, appeal, *, preview=False):
+    return db.execute(
+        INCIDENT_QUERY + f"""
+        WHERE {PUBLIC_INCIDENT}
+          AND i.intent_type = :intent
+          AND i.is_safety_critical = :safety
+          AND (i.building IS NULL OR :building IS NULL OR i.building = :building)
+          AND (
+              (:room IS NOT NULL AND i.room = :room AND i.category = :category AND
+               (:preview OR i.topic IN (:topic, 'general')
+                OR (:topic = 'ucomplex_web' AND i.topic = 'wifi_net')))
+              OR (:room IS NULL AND i.room IS NULL AND i.building = :building
+                  AND i.topic = :topic AND :topic <> 'general' AND NOT :safety)
+              OR (:room IS NULL AND i.room IS NULL AND :building IS NULL AND i.building IS NULL
+                  AND i.topic = :topic AND :topic <> 'general'
+                  AND (:intent IN ('incident', 'process_delay') OR NOT :preview)
+                  AND NOT :safety)
+          )
+        ORDER BY COALESCE(i.topic = :topic, 0) DESC, COALESCE(i.room = :room, 0) DESC,
+                 (SELECT MAX(a.timestamp) FROM incident_appeals l JOIN appeals a ON a.id = l.appeal_id
+                  WHERE l.incident_id = i.id) DESC,
+                 {PUBLIC_ORDER}
+        LIMIT 1
+        """,
+        {
+            "intent": appeal.intent_type,
+            "safety": appeal.is_safety_critical,
+            "building": appeal.building,
+            "room": appeal.room,
+            "category": appeal.category,
+            "topic": appeal.topic,
+            "preview": preview,
+        },
+    ).fetchone()
+
+
 def _detail(db, row, role="staff"):
-    fields = dict(row)
     if role == "student":
-        return IncidentDetail.model_validate({
+        student_fields = {
             "id": row["id"],
             "cluster_key": "",
             "title": "Обращение",
@@ -156,14 +290,25 @@ def _detail(db, row, role="staff"):
             "confidence": 0.0,
             "appeal_count": 0,
             "status": row["status"],
-            "summary": f"Обращение относится к категории «{row['category']}».",
+            "summary": "Доступен статус обращения.",
             "grouping_rationale": "",
             "recommended_action": "",
             "recommended_department_id": "",
             "recommended_department_name": "",
             "role_notice": "Студенту доступны статус и краткая сводка по категории обращения.",
-        })
+        }
+        if not row["is_sensitive_conflict"]:
+            public = _public_fields(row)
+            student_fields.update({
+                key: public[key]
+                for key in ("title", "category", "priority", "appeal_count")
+            })
+            for key in ("building", "room", "time_window_label", "recommended_department_name"):
+                student_fields[key] = redact_pii(public[key])[0] if public[key] is not None else None
+            student_fields["summary"] = f"Обращение относится к категории «{public['category']}»."
+        return IncidentDetail.model_validate(student_fields)
 
+    fields = _incident_fields(row)
     members = _members(db, row["id"])
     appeals = []
     protected_content = False
@@ -209,8 +354,11 @@ def _detail(db, row, role="staff"):
         )
     graph = pipeline.build_evidence_graph(
         fields["title"], row["category"], fields["building"], fields["room"],
-        row["recommended_department_name"], row["priority"] == "critical",
+        " ".join(row["recommended_department_name"].split()), row["priority"] == "critical",
         [appeal.model_dump() for appeal in appeals],
+        recurrence_label=row["recurrence_label"],
+        co_departments=fields["related_department_ids"],
+        is_conditional_route=bool(row["route_is_conditional"]),
     ) if appeals else EvidenceGraph()
 
     if role == "staff":
@@ -230,8 +378,9 @@ def _detail(db, row, role="staff"):
 
 
 def _draft_fields(draft: IncidentDraft):
-    values = draft.model_dump(mode="json", exclude={"links", "graph"})
+    values = draft.model_dump(mode="json", exclude={"links", "graph", "recurrence_of_cluster_key"})
     values["rag_sources"] = json.dumps(values["rag_sources"], ensure_ascii=False)
+    values["related_department_ids"] = json.dumps(values["related_department_ids"], ensure_ascii=False)
     return values
 
 
@@ -312,6 +461,10 @@ class Repository:
                        COUNT(*) FILTER (WHERE is_safety_critical = 1) AS safety_critical_incidents,
                        COUNT(*) FILTER (WHERE has_disputed_links) AS disputed_incidents,
                        COUNT(*) FILTER (WHERE {sql_agent.REOPENED}) AS reopened_incidents,
+                       COUNT(*) FILTER (WHERE status <> 'resolved' AND is_recurring_wave = 1)
+                           AS recurring_waves,
+                       COUNT(*) FILTER (WHERE status <> 'resolved' AND route_is_conditional = 1)
+                           AS conditional_routes,
                        COUNT(*) FILTER (WHERE is_hypothesis = 0) AS confirmed_incidents,
                        (SELECT COUNT(*) FROM notifications_outbox) AS outbox_emails,
                        (SELECT COUNT(*) FROM incident_events WHERE event_type = 'sla_escalation')
@@ -322,15 +475,19 @@ class Repository:
                 SELECT id AS incident_id, incident_label AS title, category, priority, status,
                        reopen_count, appeal_count
                 {sql_agent.INCIDENTS}
-                WHERE {sql_agent.REOPENED} OR appeal_count >= 3
-                ORDER BY reopen_count DESC, appeal_count DESC, id LIMIT 8
+                WHERE {sql_agent.REOPENED} OR appeal_count >= 3 OR is_recurring_wave = 1
+                ORDER BY reopen_count DESC, is_recurring_wave DESC, appeal_count DESC, id LIMIT 8
             """
             queries = {
                 "by_category": sql_agent.BY_CATEGORY,
                 "by_department": sql_agent.BY_DEPARTMENT,
-                "by_building": sql_agent.BY_BUILDING + " LIMIT 8",
+                "by_building": sql_agent.BY_BUILDING,
                 "by_intent": sql_agent.BY_INTENT,
                 "recurring": recurring,
+                "by_day": sql_agent.BY_DAY,
+                "by_channel": sql_agent.BY_CHANNEL,
+                "by_author_role": sql_agent.BY_AUTHOR_ROLE,
+                "top_rooms": sql_agent.rooms_query(recurring_column="recurring") + " LIMIT 8",
             }
             return {"totals": dict(totals)} | {
                 name: [dict(row) for row in db.execute(query)]
@@ -338,6 +495,7 @@ class Repository:
             }
 
     def reset_incidents(self):
+        departments = self.db.seed_departments()
         with self.db.transaction(write=True) as db:
             db.execute("DELETE FROM notifications_outbox")
             db.execute("DELETE FROM incident_events")
@@ -345,6 +503,111 @@ class Repository:
             db.execute("UPDATE incidents SET superseded_by = NULL")
             db.execute("DELETE FROM incidents")
             db.execute("DELETE FROM appeals")
+            if departments:
+                db.execute("DELETE FROM departments")
+                upsert_departments(db, departments)
+
+    def preview_appeal(self, appeal: AppealIn):
+        with self.db.transaction() as db:
+            preview = pipeline.preview_appeal(appeal, _department_rows(db))
+            row = None
+            if not detect_sensitive_conflict(appeal.text, appeal.is_anonymous):
+                row = _matching_incident(db, preview, preview=True)
+            match = IncidentMatch.model_validate(_public_fields(row)) if row is not None else None
+            return preview, match
+
+    def campus_pulse(self) -> list[CampusPulseItem]:
+        with self.db.transaction() as db:
+            rows = db.execute(f"""
+                WITH candidates AS (
+                    {INCIDENT_QUERY}
+                    WHERE {PUBLIC_INCIDENT} AND appeal_count >= 3
+                ), ranked AS (
+                    SELECT i.*, ROW_NUMBER() OVER (
+                        PARTITION BY i.topic, COALESCE(i.building, ''), COALESCE(i.room, '')
+                        ORDER BY i.is_recurring_wave DESC, (
+                            SELECT MAX(julianday(a.timestamp))
+                            FROM incident_appeals l JOIN appeals a ON a.id = l.appeal_id
+                            WHERE l.incident_id = i.id
+                        ) DESC, i.appeal_count DESC, i.updated_at DESC, i.id DESC
+                    ) AS wave_rank
+                    FROM candidates i
+                )
+                SELECT i.* FROM ranked i WHERE i.wave_rank = 1
+                ORDER BY {PUBLIC_ORDER} LIMIT 8
+            """)
+            return [CampusPulseItem.model_validate(_public_fields(row)) for row in rows]
+
+    def join_incident(self, incident_id: int, appeal: AppealIn) -> AppealIntakeResult:
+        with self.db.transaction(write=True) as db:
+            incident = _incident(db, incident_id)
+            if incident["status"] == "resolved" or incident["is_sensitive_conflict"]:
+                raise WorkflowError(409, "CONFLICT", "Инцидент закрыт для подтверждений.",
+                                    incident_id=incident_id)
+            normalized = normalize_appeal(appeal)
+            appeal_id = _insert_appeal(db, appeal, normalized, inherited=incident)
+            _put_link(db, incident_id, appeal_id, AppealLink(
+                external_id=appeal.external_id, link_reason="Подтверждение актуальности (+1)",
+                similarity_score=1, is_disputed=False,
+            ))
+            _recompute_incident_state(db, incident_id)
+            actor_role = {"staff": "staff", "executive": "executive"}.get(appeal.author_role, "student")
+            _event(db, incident_id, "appeal_joined", actor_role,
+                   appeal_id=appeal_id, external_id=appeal.external_id, author_role=appeal.author_role)
+            return self._appeal_assignment(db, appeal.external_id)
+
+    def intake_appeal(self, appeal: AppealIn) -> AppealIntakeResult:
+        normalized = normalize_appeal(appeal)
+        with self.db.transaction(write=True) as db:
+            match = None if normalized.is_sensitive_conflict else _matching_incident(db, normalized)
+            if match is not None:
+                return self._attach_intake(db, appeal, normalized, match)
+            departments = _department_rows(db)
+
+        # A provider call must not hold SQLite's write lock. Recheck the match when saving.
+        batch = pipeline.analyze_batch([appeal], departments, use_llm=normalized.topic == "general")
+        draft, = batch.incidents
+        classified, = batch.normalized_appeals
+        with self.db.transaction(write=True) as db:
+            match = None if classified.is_sensitive_conflict else _matching_incident(db, classified)
+            if match is not None:
+                return self._attach_intake(db, appeal, classified, match)
+            if not db.execute("SELECT 1 FROM departments WHERE id = ?", (draft.recommended_department_id,)).fetchone():
+                # The reference directory may have changed during classification.
+                batch = pipeline.analyze_batch([appeal], _department_rows(db), use_llm=False)
+                draft, = batch.incidents
+                classified, = batch.normalized_appeals
+            appeal_id = _insert_appeal(db, appeal, classified)
+            incident_id = _save_draft(db, draft, {classified.external_id: appeal_id})
+            _event(db, incident_id, "import", external_ids=[classified.external_id])
+            result = self._appeal_assignment(db, classified.external_id)
+            urgent_email = None
+            saved = _incident(db, incident_id)
+            if saved["priority"] == "critical" or saved["is_safety_critical"] or saved["priority"] == "high":
+                urgent_email = _record_email(db, saved, "urgent_auto")
+                _event(db, incident_id, "notify_email", "system", "Автоматическое срочное уведомление ИИ.",
+                       notification_id=urgent_email.id, trigger_type="urgent_auto")
+        if urgent_email is not None:
+            self._deliver(urgent_email)
+        return result
+
+    def _attach_intake(self, db, appeal, normalized, match) -> AppealIntakeResult:
+        appeal_id = _insert_appeal(db, appeal, normalized)
+        incident_id = match["id"]
+        disputed = normalized.topic == "ucomplex_web" and match["topic"] == "wifi_net"
+        _put_link(db, incident_id, appeal_id, AppealLink(
+            external_id=normalized.external_id,
+            link_reason="Совпадает тема или категория и место открытого инцидента",
+            similarity_score=1 if match["room"] and match["room"] == normalized.room else 0.75,
+            is_disputed=disputed,
+            disputed_reason="Помещение совпадает, но неизвестно, работали ли другие сайты."
+            if disputed else None,
+            clarification_question="Не открывался только UComplex или другие сайты тоже не работали?"
+            if disputed else None,
+        ))
+        _recompute_incident_state(db, incident_id, has_new_disputed=disputed)
+        _event(db, incident_id, "appeal_intake", external_ids=[normalized.external_id])
+        return self._appeal_assignment(db, normalized.external_id)
 
     def _deliver(self, email: OutboxEmailOut) -> OutboxEmailOut:
         # Network I/O starts after the incident change and outbox entry are committed.
@@ -411,7 +674,7 @@ class Repository:
                 parameters,
             )
             return [
-                IncidentSummary.model_validate(dict(row)) for row in rows
+                IncidentSummary.model_validate(_incident_fields(row)) for row in rows
                 if not search or search.casefold() in " ".join(
                     row[field] or "" for field in ("title", "summary", "category", "building", "room")
                 ).casefold()
@@ -440,31 +703,29 @@ class Repository:
 
     def appeal_assignment(self, external_id: str) -> AppealIntakeResult:
         with self.db.transaction() as db:
-            row = db.execute("""
-                SELECT a.external_id, a.id AS appeal_id, i.id AS incident_id,
-                       i.title AS incident_title, i.category, i.priority, i.intent_type,
-                       i.status, i.is_safety_critical, i.rag_sources
-                FROM appeals a
-                JOIN incident_appeals l ON l.appeal_id = a.id
-                JOIN incidents i ON i.id = l.incident_id
-                WHERE a.external_id = ? AND i.superseded_by IS NULL
-            """, (external_id,)).fetchone()
-            if row is None:
-                raise WorkflowError(404, "NOT_FOUND", "Обращение не найдено.", external_id=external_id)
-            return AppealIntakeResult.model_validate({
-                **dict(row), "rag_sources": json.loads(row["rag_sources"]),
-            })
+            return self._appeal_assignment(db, external_id)
+
+    @staticmethod
+    def _appeal_assignment(db, external_id: str) -> AppealIntakeResult:
+        row = db.execute("""
+            SELECT a.external_id, a.id AS appeal_id, i.id AS incident_id,
+                   i.title AS incident_title, i.category, i.priority, i.intent_type,
+                   i.status, i.is_safety_critical, i.rag_sources
+            FROM appeals a
+            JOIN incident_appeals l ON l.appeal_id = a.id
+            JOIN incidents i ON i.id = l.incident_id
+            WHERE a.external_id = ? AND i.superseded_by IS NULL
+        """, (external_id,)).fetchone()
+        if row is None:
+            raise WorkflowError(404, "NOT_FOUND", "Обращение не найдено.", external_id=external_id)
+        return AppealIntakeResult.model_validate({
+            **dict(row), "rag_sources": json.loads(row["rag_sources"]),
+        })
 
     def import_appeals(self, appeals: list[AppealIn], departments: list[DepartmentIn]):
         start = perf_counter()
         with self.db.transaction(write=True) as db:
-            db.executemany(
-                """
-                INSERT INTO departments (id, name, data) VALUES (?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data
-                """,
-                ((d.id, d.name, d.model_dump_json()) for d in departments),
-            )
+            upsert_departments(db, departments)
             known = {row["dedup_key"] for row in db.execute("SELECT dedup_key FROM appeals")}
             fresh = {}
             appeal_ids = {}
@@ -477,22 +738,7 @@ class Repository:
                 appeal = appeal.model_copy(update={"external_id": normalized.external_id})
                 fresh[appeal.external_id] = appeal
                 pii_count += bool(normalized.pii_detected)
-                appeal_ids[appeal.external_id] = _insert(db, "appeals", {
-                    "dedup_key": normalized.dedup_key,
-                    "external_id": appeal.external_id,
-                    "timestamp": appeal.timestamp,
-                    "text": appeal.text,
-                    "redacted_text": normalized.redacted_text,
-                    "pii_detected": json.dumps(normalized.pii_detected, ensure_ascii=False),
-                    "building": normalized.building,
-                    "room": normalized.room,
-                    "category": normalized.category,
-                    "intent_type": normalized.intent_type,
-                    "source": appeal.source,
-                    "is_anonymous": appeal.is_anonymous,
-                    "is_safety_critical": normalized.is_safety_critical,
-                    "is_sensitive_conflict": normalized.is_sensitive_conflict,
-                })
+                appeal_ids[appeal.external_id] = _insert_appeal(db, appeal, normalized)
 
             llm_mode = "local_fallback"
             created = updated = 0
@@ -512,7 +758,7 @@ class Repository:
     def _analyze_import(self, db, fresh, appeal_ids):
         departments = _department_rows(db)
         existing = [
-            IncidentSummary.model_validate(dict(row))
+            IncidentSummary.model_validate(_incident_fields(row))
             for row in db.execute(INCIDENT_QUERY + " WHERE i.superseded_by IS NULL ORDER BY i.id")
         ]
         eligible = db.execute("""
@@ -579,16 +825,22 @@ class Repository:
             elif action == "route":
                 department_id = _require(request.department_id, "department_id")
                 department = db.execute(
-                    "SELECT name FROM departments WHERE id = ?", (department_id,)
+                    "SELECT data FROM departments WHERE id = ?", (department_id,)
                 ).fetchone()
                 if department is None:
                     raise WorkflowError(404, "NOT_FOUND", "Подразделение не найдено.",
                                         department_id=department_id)
+                department = DepartmentIn.model_validate_json(department["data"])
                 fields.update(
                     locked_by_human=True, status="routed",
                     recommended_department_id=department_id,
-                    recommended_department_name=department["name"],
-                    recommended_action=f"Передано на проверку в {department['name']}.",
+                    recommended_department_name=department.name,
+                    recommended_action=f"Передано на проверку в {department.name}.",
+                    related_department_ids=json.dumps(department.related_unit_ids, ensure_ascii=False),
+                    related_units_note=department.related_units,
+                    route_source_url=department.source_url,
+                    route_is_conditional=department.is_conditional_route,
+                    route_verification_note=department.verification_note,
                 )
             elif action == "status_change":
                 status = _require(request.status, "status")

@@ -12,27 +12,20 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from backend.core.campus import OFFICIAL_CHSU_BUILDINGS
 from backend.core.normalizer import BUILDING_ALIASES
 
-TriggerType = Literal["manual", "route", "escalate", "sla_breach"]
+TriggerType = Literal["manual", "route", "escalate", "sla_breach", "urgent_auto", "resolved"]
 DeliveryStatus = Literal["sent_smtp", "outbox_demo", "failed"]
-DEFAULT_RECIPIENT = "dekanat-demo@chesu.local"
-KNOWN_BUILDINGS = {building for _, building in BUILDING_ALIASES}
-KNOWN_DEPARTMENTS = {
-    "ИТ-служба ЧГУ",
-    "Служба технического оснащения",
-    "Учебное управление и деканаты",
-    "Служба эксплуатации (АХЧ)",
-    "Управление по работе со студентами и финансы",
-    "Управление научных исследований",
-    "Служба комплексной безопасности",
-    "Независимая комиссия / Контрольное управление",
-}
+DEFAULT_RECIPIENT = "isadadashev777@gmail.com"
+KNOWN_BUILDINGS = {building for _, building in BUILDING_ALIASES} | set(OFFICIAL_CHSU_BUILDINGS)
 TRIGGER_NOTES = {
     "manual": "Уведомление по инициативе сотрудника.",
     "route": "Проблема передана в ответственное подразделение.",
     "escalate": "Приоритет пересмотрен сотрудником.",
-    "sla_breach": "Смоделировано нарушение срока реагирования (SLA).",
+    "sla_breach": "Нарушение срока реагирования (SLA).",
+    "urgent_auto": "Автоматическое срочное уведомление ИИ (высокий/критический приоритет).",
+    "resolved": "Проблема отмечена как решённая — уведомление направлено автору.",
 }
 PRIORITY_LABELS = {
     "low": "Низкий", "medium": "Средний", "high": "Высокий", "critical": "Критический",
@@ -86,12 +79,10 @@ def build_email(incident, trigger: TriggerType) -> tuple[str, str]:
     if not sensitive:
         if building in KNOWN_BUILDINGS:
             location.append(building)
-        if room and (re.fullmatch(r"[0-9]{2,4}[а-яa-z]?", room) or room in {"лифт", "коридор 3 этаж"}):
+        if room and (re.fullmatch(r"[0-9]{1,2}-[0-9]{2,3}[а-яa-z]?", room, re.IGNORECASE) or re.fullmatch(r"[0-9]{2,4}[а-яa-z]?", room, re.IGNORECASE) or room in {"лифт", "коридор 3 этаж"}):
             location.append(f"помещение {room}")
 
-    department = incident["recommended_department_name"]
-    if department not in KNOWN_DEPARTMENTS:
-        department = "Подразделение, указанное в карточке проблемы"
+    department = (incident["recommended_department_name"] or "").strip() or "Подразделение, указанное в карточке проблемы"
     if sensitive:
         action = "Организовать независимую проверку с соблюдением конфиденциальности."
     elif incident["is_safety_critical"]:
@@ -126,7 +117,7 @@ def deliver_email(email: OutboxEmailOut) -> tuple[DeliveryStatus, str | None]:
 
     try:
         message = EmailMessage()
-        message["From"] = os.getenv("SMTP_FROM") or "unipulse-demo@chesu.local"
+        message["From"] = os.getenv("SMTP_FROM") or user
         message["To"] = email.recipient
         message["Subject"] = email.subject
         message.set_content(email.body)

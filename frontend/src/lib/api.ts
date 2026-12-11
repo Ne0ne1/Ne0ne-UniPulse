@@ -3,7 +3,10 @@ import type {
   AnalyticsAnswer,
   AppealIntakeRequest,
   AppealIntakeResult,
+  AppealPreviewRequest,
+  AppealPreviewResult,
   BenchmarkResult,
+  CampusPulseItem,
   ClarificationRequest,
   ClarificationResponse,
   DepartmentIn,
@@ -14,6 +17,7 @@ import type {
   ImportCsvResponse,
   IncidentDetail,
   IncidentFilters,
+  IncidentJoinRequest,
   IncidentSummary,
   LLMMode,
   LLMSettings,
@@ -50,15 +54,16 @@ async function json<T>(path: string, options?: RequestInit): Promise<T> {
   return (await request(path, options)).json();
 }
 
-function post<T>(path: string, payload: object): Promise<T> {
+function post<T>(path: string, payload: object, signal?: AbortSignal): Promise<T> {
   return json<T>(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
-export type ImportSource = { demo: 5 | 350 } | { appeals: File; departments?: File };
+export type ImportSource = { demo: 5 | 350 | 500 } | { appeals: File; departments?: File };
 export type IncidentAction = Omit<StaffActionRequest, "actor_role">;
 
 export const api = {
@@ -77,6 +82,11 @@ export const api = {
   suggest: (text: string, signal?: AbortSignal) =>
     json<RagSource[]>(`/kb/suggest?${new URLSearchParams({ q: text, limit: "2" })}`, { signal }),
   intake: (payload: AppealIntakeRequest) => post<AppealIntakeResult>("/appeals/intake", payload),
+  preview: (payload: AppealPreviewRequest, signal?: AbortSignal) =>
+    post<AppealPreviewResult>("/appeals/preview", payload, signal),
+  campusPulse: (signal?: AbortSignal) => json<CampusPulseItem[]>("/campus/pulse", { signal }),
+  joinIncident: (id: number, payload: IncidentJoinRequest = {}) =>
+    post<AppealIntakeResult>(`/incidents/${id}/join`, payload),
   incidents(filters: IncidentFilters = {}, signal?: AbortSignal) {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(filters)) {

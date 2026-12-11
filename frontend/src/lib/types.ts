@@ -14,6 +14,16 @@ export interface DepartmentIn {
   keywords: string[];
   escalation_contact: string | null;
   is_demo: boolean;
+  responsibilities?: string;
+  official_scope_summary?: string;
+  related_units?: string;
+  related_unit_ids?: string[];
+  source_url?: string;
+  source_urls?: string[];
+  verification_note?: string;
+  verified_at?: string;
+  dataset_note?: string;
+  is_conditional_route?: boolean;
 }
 
 export interface RagSource {
@@ -22,6 +32,7 @@ export interface RagSource {
   snippet: string;
   source_type: "regulation" | "past_incident" | "faq";
   score: number;
+  source_url?: string;
   is_demo: boolean;
 }
 
@@ -49,13 +60,58 @@ export interface ClarificationResponse {
   graph: EvidenceGraph;
 }
 
-export interface AppealIntakeRequest {
+export interface AppealPreviewRequest {
   text: string;
   building?: string;
   room?: string;
-  is_anonymous: boolean;
-  source: "ucomplex_widget";
+  author_role?: string;
+}
+
+export interface AppealIntakeRequest extends AppealPreviewRequest {
+  channel?: string;
+  is_anonymous?: boolean;
+  source?: string;
   attachment_name?: string;
+}
+
+export interface IncidentMatch {
+  id: number;
+  title: string;
+  appeal_count: number;
+  status: IncidentStatus;
+  building: string | null;
+  room: string | null;
+  recommended_department_id: string;
+  recommended_department_name: string;
+}
+
+export interface AppealPreviewResult {
+  clean_text: string;
+  category: string;
+  topic: string;
+  intent_type: IntentType;
+  building: string | null;
+  room: string | null;
+  is_safety_critical: boolean;
+  recommended_department_id: string;
+  recommended_department_name: string;
+  rag_sources: RagSource[];
+  matching_incident?: IncidentMatch | null;
+}
+
+export interface CampusPulseItem extends IncidentMatch {
+  category: string;
+  priority: PriorityLevel;
+  is_recurring_wave: boolean;
+  recurrence_label: string | null;
+  updated_at: string;
+  time_window_label?: string;
+}
+
+export interface IncidentJoinRequest {
+  author_role?: string;
+  channel?: string;
+  comment?: string;
 }
 
 export interface AppealIntakeResult {
@@ -73,11 +129,13 @@ export interface AppealIntakeResult {
 
 export interface GraphNode {
   id: string;
-  type: "appeal" | "location" | "service" | "incident" | "department";
+  type: "appeal" | "appeal_cluster" | "location" | "service" | "incident" | "department" | "recurrence";
   label: string;
   subtitle: string | null;
   is_disputed: boolean;
   is_critical: boolean;
+  hidden_count?: number;
+  hidden_appeal_ids?: string[];
   position: Record<string, number>;
 }
 
@@ -116,6 +174,13 @@ export interface IncidentSummary {
   time_window_label: string;
   recommended_department_id: string;
   recommended_department_name: string;
+  related_department_ids: string[];
+  related_units_note: string;
+  route_source_url: string;
+  route_is_conditional: boolean;
+  route_verification_note: string;
+  recurrence_label: string | null;
+  is_recurring_wave: boolean;
   reopen_count: number;
   created_at: string | null;
   updated_at: string | null;
@@ -133,6 +198,9 @@ export interface AppealDetail {
   category: string;
   intent_type: IntentType;
   source: string;
+  author_role: string;
+  channel: string;
+  data_origin: string;
   is_anonymous: boolean;
   link_reason: string | null;
   similarity_score: number | null;
@@ -265,6 +333,8 @@ export interface ExecutiveAnalytics {
     safety_critical_incidents: number;
     disputed_incidents: number;
     reopened_incidents: number;
+    recurring_waves: number;
+    conditional_routes: number;
     confirmed_incidents: number;
     outbox_emails: number;
     sla_escalations: number;
@@ -273,6 +343,10 @@ export interface ExecutiveAnalytics {
   by_department: (AnalyticsCounts & { department_id: string; department_name: string; critical: number })[];
   by_building: (AnalyticsCounts & { building: string; critical: number })[];
   by_intent: (AnalyticsCounts & { intent_type: IntentType })[];
+  by_day: { day: string; appeals: number }[];
+  by_channel: { channel: string; appeals: number }[];
+  by_author_role: { author_role: string; appeals: number }[];
+  top_rooms: (AnalyticsCounts & { building: string; room: string; recurring: number })[];
   recurring: {
     incident_id: number;
     title: string;

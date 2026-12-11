@@ -19,6 +19,7 @@ from backend.core.normalizer import normalize_appeal
 from backend.core.privacy import redact_pii
 from backend.core.schemas import (
     AppealIn,
+    AppealPreviewOut,
     BenchmarkOut,
     ClarificationRequest,
     ClarificationResponse,
@@ -33,7 +34,14 @@ from backend.core.schemas import (
     RagSource,
     StaffActionRequest,
 )
-from backend.db.repository import AppealIntakeResult, DisputedAppeal, Repository, WorkflowError
+from backend.db.repository import (
+    AppealIntakeResult,
+    CampusPulseItem,
+    DisputedAppeal,
+    IncidentMatch,
+    Repository,
+    WorkflowError,
+)
 from backend.services import sql_agent
 from backend.services.email_notifier import OutboxEmailOut, TriggerType
 
@@ -49,13 +57,28 @@ def repository(request: Request) -> Repository:
 Repo = Annotated[Repository, Depends(repository)]
 
 
-class AppealIntakeRequest(BaseModel):
+class AppealPreviewRequest(BaseModel):
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3)]
     building: str | None = None
     room: str | None = None
+    author_role: str = "student"
+
+
+class AppealIntakeRequest(AppealPreviewRequest):
+    channel: str = "mobile_form"
     is_anonymous: bool = False
     source: str = "ucomplex_widget"
     attachment_name: str | None = None
+
+
+class AppealPreviewResponse(AppealPreviewOut):
+    matching_incident: IncidentMatch | None = None
+
+
+class IncidentJoinRequest(BaseModel):
+    author_role: str = "student"
+    channel: str = "mobile_form"
+    comment: str | None = None
 
 
 class NotifyRequest(BaseModel):
@@ -81,11 +104,23 @@ class AnalyticsQuestion(BaseModel):
     question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=1000)]
 
 
-def _csv_rows(content: bytes, required: set[str]):
-    reader = csv.DictReader(io.StringIO(content.decode("utf-8-sig"), newline=""), strict=True)
-    if not required.issubset(reader.fieldnames or []):
+def _csv_rows(content: bytes, *required: tuple[str, ...]):
+    try:
+        decoded = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        decoded = content.decode("cp1251")
+    for delimiter in (",", ";"):
+        reader = csv.DictReader(io.StringIO(decoded, newline=""), delimiter=delimiter, strict=True)
+        try:
+            headers = [field.strip() for field in reader.fieldnames or []]
+        except csv.Error:
+            continue
+        if all(any(name in headers for name in aliases) for aliases in required):
+            reader.fieldnames = headers
+            break
+    else:
         raise WorkflowError(422, "VALIDATION_ERROR", "Проверьте названия столбцов CSV.",
-                            required_columns=sorted(required))
+                            required_columns=["/".join(aliases) for aliases in required])
     for row in reader:
         if None in row:
             raise WorkflowError(422, "VALIDATION_ERROR", "Лишние значения в строке CSV.",
@@ -95,45 +130,24 @@ def _csv_rows(content: bytes, required: set[str]):
 
 def _parse_appeals(content: bytes):
     appeals = []
-    for line, row in _csv_rows(content, {"timestamp", "text"}):
+    for line, row in _csv_rows(content, ("created_at", "timestamp"), ("text",)):
         if not row["text"]:
             raise WorkflowError(422, "VALIDATION_ERROR", "Текст обращения отсутствует.",
                                 line=line, field="text")
-        try:
-            appeals.append(AppealIn(
-                external_id=row.get("external_id", ""),
-                timestamp=row["timestamp"],
-                text=row["text"],
-                building=row.get("building") or row.get("location") or None,
-                room=row.get("room") or None,
-                source=row.get("source") or "csv",
-                is_anonymous=row.get("is_anonymous") or False,
-            ))
-        except ValidationError as error:
-            raise WorkflowError(422, "VALIDATION_ERROR", "Некорректное обращение в CSV.",
-                                line=line) from error
+        if not (row.get("created_at") or row.get("timestamp")):
+            raise WorkflowError(422, "VALIDATION_ERROR", "Укажите дату обращения.", line=line)
+        appeals.append(pipeline.parse_appeal_row(row))
     return appeals
 
 
 def _parse_departments(content: bytes):
     departments = []
-    for line, row in _csv_rows(content, {"id", "name"}):
-        if not row["id"] or not row["name"]:
+    for line, row in _csv_rows(content, ("department_id", "id"), ("department_name", "name")):
+        department = pipeline.parse_department_row(row)
+        if not department.id or not department.name:
             raise WorkflowError(422, "VALIDATION_ERROR", "Укажите ID и название подразделения.",
                                 line=line)
-        try:
-            departments.append(DepartmentIn(
-                id=row["id"],
-                name=row["name"],
-                area=row.get("area", ""),
-                categories=[item.strip() for item in row.get("categories", "").split("|") if item.strip()],
-                keywords=[item.strip() for item in row.get("keywords", "").split(",") if item.strip()],
-                escalation_contact=row.get("escalation_contact") or None,
-                is_demo=row.get("is_demo") or True,
-            ))
-        except ValidationError as error:
-            raise WorkflowError(422, "VALIDATION_ERROR", "Некорректное подразделение в CSV.",
-                                line=line) from error
+        departments.append(department)
     return departments
 
 
@@ -193,7 +207,7 @@ def import_csv(
     request: Request,
     repo: Repo,
     use_demo: bool = False,
-    demo_set: Literal["5", "350"] = "350",
+    demo_set: Literal["5", "350", "500"] = "500",
     appeals_file: Annotated[UploadFile | None, File()] = None,
     departments_file: Annotated[UploadFile | None, File()] = None,
 ) -> ImportCsvResponse:
@@ -208,8 +222,8 @@ def import_csv(
             content = appeals_file.file.read()
         appeals = _parse_appeals(content)
         uploaded_departments = _parse_departments(departments_file.file.read()) if departments_file else []
-    except (UnicodeDecodeError, csv.Error) as error:
-        raise WorkflowError(422, "VALIDATION_ERROR", "Проверьте формат CSV и кодировку UTF-8.") from error
+    except (UnicodeDecodeError, csv.Error, ValidationError) as error:
+        raise WorkflowError(422, "VALIDATION_ERROR", "Проверьте формат CSV и кодировку UTF-8 или CP1251.") from error
     return repo.import_appeals(appeals, uploaded_departments)
 
 
@@ -290,6 +304,32 @@ def disputed_appeals(repo: Repo) -> list[DisputedAppeal]:
     return repo.disputed_appeals()
 
 
+@router.post("/appeals/preview")
+def preview_appeal(payload: AppealPreviewRequest, repo: Repo) -> AppealPreviewResponse:
+    appeal = AppealIn(external_id="", timestamp="", **payload.model_dump())
+    preview, match = repo.preview_appeal(appeal)
+    return AppealPreviewResponse(**preview.model_dump(), matching_incident=match)
+
+
+@router.get("/campus/pulse")
+def campus_pulse(repo: Repo) -> list[CampusPulseItem]:
+    return repo.campus_pulse()
+
+
+@router.post("/incidents/{incident_id}/join")
+def join_incident(incident_id: int, repo: Repo, payload: IncidentJoinRequest | None = None) -> AppealIntakeResult:
+    payload = payload or IncidentJoinRequest()
+    appeal = AppealIn(
+        external_id=f"#UC-{uuid4().hex.upper()}",
+        timestamp=datetime.now().isoformat(timespec="seconds"),
+        text=(payload.comment or "").strip() or "Подтверждаю актуальность проблемы (+1 через Пульс кампуса)",
+        author_role=payload.author_role,
+        channel=payload.channel,
+        source=payload.channel,
+    )
+    return repo.join_incident(incident_id, appeal)
+
+
 @router.post("/appeals/intake")
 def intake_appeal(payload: AppealIntakeRequest, repo: Repo) -> AppealIntakeResult:
     text = payload.text
@@ -306,9 +346,10 @@ def intake_appeal(payload: AppealIntakeRequest, repo: Repo) -> AppealIntakeResul
         room=payload.room,
         source=payload.source,
         is_anonymous=payload.is_anonymous,
+        author_role=payload.author_role,
+        channel=payload.channel,
     )
-    repo.import_appeals([appeal], [])
-    return repo.appeal_assignment(appeal.external_id)
+    return repo.intake_appeal(appeal)
 
 
 @router.post("/appeals/{appeal_id}/clarify")
@@ -354,7 +395,10 @@ def ask_analytics(payload: AnalyticsQuestion, repo: Repo):
 @router.get("/benchmark/run")
 def benchmark(request: Request) -> BenchmarkOut:
     data_dir = request.app.state.data_dir
-    return pipeline.run_benchmark(str(data_dir / "benchmark_gold.csv"), str(data_dir / "departments.csv"))
+    gold_path = data_dir / "benchmark_gold_v2.csv"
+    if not gold_path.is_file():
+        gold_path = data_dir / "benchmark_gold.csv"
+    return pipeline.run_benchmark(gold_path, data_dir / "departments.csv")
 
 
 def _csv_cell(value):

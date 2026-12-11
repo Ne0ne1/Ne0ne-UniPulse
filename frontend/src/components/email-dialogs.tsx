@@ -26,7 +26,7 @@ export function NotifyDialog({ recipient: initialRecipient, busy, error, onSubmi
   onSubmit: (payload: NotifyRequest) => Promise<boolean>;
   onClose: () => void;
 }) {
-  const [recipient, setRecipient] = useState(initialRecipient?.includes("@") ? initialRecipient : "dekanat-demo@chesu.local");
+  const [recipient, setRecipient] = useState(initialRecipient?.includes("@") ? initialRecipient : "isadadashev777@gmail.com");
   const [note, setNote] = useState("");
 
   async function submit(event: FormEvent<HTMLFormElement>) {

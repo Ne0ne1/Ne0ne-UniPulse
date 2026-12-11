@@ -18,6 +18,8 @@ IncidentStatus = Literal[
     "reopened",
 ]
 ActorRole = Literal["student", "staff", "executive", "system"]
+AuthorRole = Literal["student", "teacher", "staff", "unknown"]
+IntakeChannel = Literal["web_form", "mobile_form", "email", "staff_intake", "ucomplex_widget", "csv"]
 StaffActionType = Literal[
     "confirm",
     "split_appeal",
@@ -33,11 +35,22 @@ LLMMode = Literal["gemini", "ollama", "openai_compat", "local_fallback"]
 class DepartmentIn(BaseModel):
     id: str
     name: str
-    area: str
+    area: str = ""
     categories: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     escalation_contact: Optional[str] = None
     is_demo: bool = True
+    # Official v2 CHSU metadata (chesu.ru)
+    responsibilities: str = ""
+    official_scope_summary: str = ""
+    related_units: str = ""
+    related_unit_ids: list[str] = Field(default_factory=list)
+    source_url: str = ""
+    source_urls: list[str] = Field(default_factory=list)
+    verification_note: str = ""
+    verified_at: str = ""
+    dataset_note: str = ""
+    is_conditional_route: bool = False
 
 
 class AppealIn(BaseModel):
@@ -48,6 +61,9 @@ class AppealIn(BaseModel):
     room: Optional[str] = None
     source: str = "csv"
     is_anonymous: bool = False
+    author_role: str = "student"
+    channel: str = "web_form"
+    data_origin: str = "live_intake"
 
 
 class NormalizedAppeal(BaseModel):
@@ -55,18 +71,25 @@ class NormalizedAppeal(BaseModel):
     dedup_key: str
     timestamp: str
     timestamp_minutes: Optional[int] = None
+    calendar_day: Optional[str] = None
     raw_text: str
+    clean_core_text: str = ""
     redacted_text: str
     pii_detected: list[str] = Field(default_factory=list)
     building: Optional[str] = None
     room: Optional[str] = None
+    floor: Optional[int] = None
     class_period: Optional[int] = None
+    topic: str = "general"
     category: str
     intent_type: IntentType
     service_tags: list[str] = Field(default_factory=list)
     is_safety_critical: bool = False
     is_sensitive_conflict: bool = False
     missing_fields: list[str] = Field(default_factory=list)
+    author_role: str = "student"
+    channel: str = "web_form"
+    data_origin: str = "live_intake"
 
 
 class AppealLink(BaseModel):
@@ -84,16 +107,19 @@ class RagSource(BaseModel):
     snippet: str
     source_type: Literal["regulation", "past_incident", "faq"]
     score: float = Field(ge=0.0, le=1.0)
+    source_url: str = ""
     is_demo: bool = True
 
 
 class GraphNode(BaseModel):
     id: str
-    type: Literal["appeal", "location", "service", "incident", "department"]
+    type: Literal["appeal", "appeal_cluster", "location", "service", "incident", "department", "recurrence"]
     label: str
     subtitle: Optional[str] = None
     is_disputed: bool = False
     is_critical: bool = False
+    hidden_count: int = 0
+    hidden_appeal_ids: list[str] = Field(default_factory=list)
     position: dict[str, float] = Field(default_factory=lambda: {"x": 0.0, "y": 0.0})
 
 
@@ -115,6 +141,7 @@ class IncidentDraft(BaseModel):
     cluster_key: str
     title: str
     is_hypothesis: bool = True
+    topic: str = "general"
     category: str
     intent_type: IntentType
     priority: PriorityLevel
@@ -129,6 +156,14 @@ class IncidentDraft(BaseModel):
     grouping_rationale: str
     recommended_department_id: str
     recommended_department_name: str
+    related_department_ids: list[str] = Field(default_factory=list)
+    related_units_note: str = ""
+    route_source_url: str = ""
+    route_is_conditional: bool = False
+    route_verification_note: str = ""
+    recurrence_of_cluster_key: Optional[str] = None
+    recurrence_label: Optional[str] = None
+    is_recurring_wave: bool = False
     recommended_action: str
     rag_sources: list[RagSource] = Field(default_factory=list)
     links: list[AppealLink] = Field(default_factory=list)
@@ -156,6 +191,13 @@ class IncidentSummary(BaseModel):
     time_window_label: str = ""
     recommended_department_id: str
     recommended_department_name: str
+    related_department_ids: list[str] = Field(default_factory=list)
+    related_units_note: str = ""
+    route_source_url: str = ""
+    route_is_conditional: bool = False
+    route_verification_note: str = ""
+    recurrence_label: Optional[str] = None
+    is_recurring_wave: bool = False
     reopen_count: int = 0
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
@@ -173,6 +215,9 @@ class AppealDetail(BaseModel):
     category: str
     intent_type: IntentType
     source: str = "csv"
+    author_role: str = "student"
+    channel: str = "web_form"
+    data_origin: str = "live_intake"
     is_anonymous: bool = False
     link_reason: Optional[str] = None
     similarity_score: Optional[float] = None
@@ -272,6 +317,19 @@ class BenchmarkOut(BaseModel):
     time_saved_percent: float
     llm_mode: LLMMode
     hard_cases_summary: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AppealPreviewOut(BaseModel):
+    clean_text: str
+    category: str
+    topic: str
+    intent_type: IntentType
+    building: Optional[str] = None
+    room: Optional[str] = None
+    is_safety_critical: bool = False
+    recommended_department_id: str = ""
+    recommended_department_name: str = ""
+    rag_sources: list[RagSource] = Field(default_factory=list)
 
 
 class ErrorDetail(BaseModel):

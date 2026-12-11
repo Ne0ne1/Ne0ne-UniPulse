@@ -2,29 +2,40 @@
 
 import { Database, Search } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Text, Tooltip, XAxis, YAxis } from "recharts";
 import { api, errorMessage } from "@/lib/api";
-import { intentLabels, modeLabels, priorityLabels, statusLabels } from "@/lib/labels";
-import type { AnalyticsAnswer, ExecutiveAnalytics, IncidentStatus, IntentType, PriorityLevel } from "@/lib/types";
+import { authorRoleLabels, channelLabels, intentLabels, modeLabels as providerLabels, priorityLabels, statusLabels } from "@/lib/labels";
+import type { AnalyticsAnswer, DepartmentIn, ExecutiveAnalytics, IncidentStatus, IntentType, PriorityLevel } from "@/lib/types";
+
+const channelAndRoleQuestion = "Через какие каналы и от каких ролей поступают обращения?";
+const modeLabels = { ...providerLabels, local_fallback: "Оффлайн-аналитик" };
 
 const questions = [
-  "Какие проблемы повторились после Решено?",
+  "Какие есть CRITICAL сигналы безопасности?",
   "Какие корпуса дают больше всего обращений?",
-  "Сравнить FAQ, задержки процессов и реальные сбои",
-  "Нагрузка и критические проблемы по подразделениям",
+  "Что происходит в аудитории 3-21 и были ли рецидивы?",
+  "Динамика обращений по дням за ноябрь и декабрь",
+  channelAndRoleQuestion,
+];
+
+const campusBuildings = [
+  "Учебный корпус №1, ул. А. Шерипова, 32",
+  "Учебный корпус №2, ул. А. Шерипова, 32",
+  "Учебный корпус, б-р Дудаева, 17",
+  "Общежитие, ул. Льва Яшина, 31",
+  "Столовая, б-р Дудаева, 17",
+  "Пищеблок, ул. Субры Кишиевой (Киевская), 33",
+  "Библиотека, ул. А. Шерипова, 32",
 ];
 
 const metrics = {
-  total_appeals: "Обращения",
-  total_incidents: "Проблемы",
-  grouped_incidents: "Группы обращений",
-  safety_critical_incidents: "Сигналы безопасности",
-  disputed_incidents: "Проблемы со спорными связями",
+  safety_critical_incidents: "Сигналы безопасности и ЧП",
+  recurring_waves: "Системные рецидивы",
   reopened_incidents: "Переоткрытые проблемы",
-  confirmed_incidents: "Подтверждённые проблемы",
-  outbox_emails: "Письма в журнале",
-  sla_escalations: "Эскалации по SLA",
-} satisfies Record<keyof ExecutiveAnalytics["totals"], string>;
+  total_incidents: "Всего проблем",
+  total_appeals: "Всего обращений",
+  outbox_emails: "Отправлено писем",
+} as const;
 
 const columnLabels: Record<string, string> = {
   incident_id: "№ проблемы",
@@ -43,6 +54,13 @@ const columnLabels: Record<string, string> = {
   intent_type: "Тип",
   metric: "Показатель",
   total: "Количество",
+  day: "Дата",
+  channel: "Канал поступления",
+  author_role: "Роль заявителя",
+  room: "Аудитория",
+  recurring_waves: "Повторных волн",
+  is_recurring_wave: "Повторная волна",
+  route_is_conditional: "Условный маршрут",
 };
 
 const slaLabels: Record<string, string> = {
@@ -59,23 +77,36 @@ function cellLabel(column: string, value: string | number | null) {
   if (column === "status") return statusLabels[value as IncidentStatus] ?? value;
   if (column === "priority") return priorityLabels[value as PriorityLevel] ?? value;
   if (column === "metric") return slaLabels[value] ?? value;
+  if (column === "day") return dayLabel(String(value));
+  if (column === "channel") return channelLabels[value] ?? value;
+  if (column === "author_role") return authorRoleLabels[value] ?? value;
+  if (column === "is_recurring_wave" || column === "route_is_conditional") return Number(value) === 1 ? "Да" : "Нет";
   return value;
 }
 
-function CountsChart({ title, data, showCritical = false }: {
+function dayLabel(day: string) {
+  const [year, month, date] = day.split("-");
+  return year && month && date ? `${date}.${month}` : day;
+}
+
+function CountsChart({ title, data, showCritical = false, wideLabels = false }: {
   title: string;
   data: { label: string; incidents: number; appeals: number; critical?: number }[];
   showCritical?: boolean;
+  wideLabels?: boolean;
 }) {
   return (
     <section className="panel analytics-panel">
       <h2>{title}</h2>
-      <div className="analytics-chart" style={{ height: Math.max(220, data.length * (showCritical ? 45 : 38) + 52) }}>
-        <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 400, height: 220 }}>
+      <div className={wideLabels ? "analytics-chart-scroll" : undefined}>
+      <div className={`analytics-chart ${wideLabels ? "analytics-chart-wide" : ""}`} style={{ height: Math.max(220, data.length * (showCritical ? 46 : 38) + 52) }}>
+        <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: wideLabels ? 560 : 400, height: 220 }}>
           <BarChart data={data} layout="vertical" barGap={2} margin={{ top: 6, right: 12, bottom: 4 }}>
             <CartesianGrid horizontal={false} stroke="#dce7e4" strokeDasharray="3 4" />
-            <YAxis type="category" dataKey="label" width={140} interval={0} tickLine={false} axisLine={false} fontSize={11}
-              tickFormatter={(value: string) => value.length > 23 ? value.slice(0, 22) + "…" : value} />
+            <YAxis type="category" dataKey="label" width={wideLabels ? 280 : 140} interval={0} tickLine={false} axisLine={false}
+              tick={({ x, y, payload }) => (
+                <Text x={x} y={y} width={wideLabels ? 264 : 125} verticalAnchor="middle" textAnchor="end" fill="#365953" fontSize={12}>{payload.value}</Text>
+              )} />
             <XAxis type="number" allowDecimals={false} tickLine={false} axisLine={false} fontSize={11} />
             <Tooltip />
             <Legend />
@@ -85,13 +116,77 @@ function CountsChart({ title, data, showCritical = false }: {
           </BarChart>
         </ResponsiveContainer>
       </div>
+      </div>
+    </section>
+  );
+}
+
+function DailyChart({ data }: { data: ExecutiveAnalytics["by_day"] }) {
+  return (
+    <section className="panel analytics-panel">
+      <div className="section-heading">
+        <h2>Динамика обращений по дням</h2>
+        {data.length > 0 && <span className="badge neutral">{dayLabel(data[0].day)} – {dayLabel(data[data.length - 1].day)}</span>}
+      </div>
+      <div className="analytics-chart daily-chart">
+        <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 520, height: 230 }}>
+          <LineChart data={data} margin={{ top: 10, right: 20, bottom: 0, left: 0 }}>
+            <CartesianGrid vertical={false} stroke="#dce7e4" strokeDasharray="3 4" />
+            <XAxis dataKey="day" tickFormatter={dayLabel} tickLine={false} axisLine={false} fontSize={11} minTickGap={12} />
+            <YAxis allowDecimals={false} tickLine={false} axisLine={false} fontSize={11} width={36} />
+            <Tooltip labelFormatter={(day) => dayLabel(String(day))} />
+            <Line type="linear" dataKey="appeals" name="Обращения" stroke="#0f8a7e" strokeWidth={2.5}
+              dot={{ r: 3 }} activeDot={{ r: 5 }} isAnimationActive={false} />
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+    </section>
+  );
+}
+
+function AppealBreakdown({ title, data }: { title: string; data: { label: string; appeals: number }[] }) {
+  return (
+    <section className="panel analytics-panel">
+      <h2>{title}</h2>
+      <div className="analytics-chart" style={{ height: Math.max(126, data.length * 33 + 34) }}>
+        <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 380, height: 170 }}>
+          <BarChart data={data} layout="vertical" margin={{ right: 16 }}>
+            <XAxis type="number" allowDecimals={false} tickLine={false} axisLine={false} fontSize={11} />
+            <YAxis type="category" dataKey="label" width={135} interval={0} tickLine={false} axisLine={false} fontSize={11} />
+            <Tooltip />
+            <Bar dataKey="appeals" name="Обращения" fill="#0f8a7e" radius={[0, 4, 4, 0]} maxBarSize={16} />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+    </section>
+  );
+}
+
+function TopRooms({ rooms }: { rooms: ExecutiveAnalytics["top_rooms"] }) {
+  return (
+    <section className="panel analytics-panel">
+      <h2>Топ проблемных аудиторий ЧГУ</h2>
+      {rooms.length > 0 ? <div className="analytics-table-scroll">
+        <table className="analytics-table">
+          <thead><tr><th scope="col">Аудитория и корпус</th><th scope="col">Проблем</th><th scope="col">Обращений</th></tr></thead>
+          <tbody>{rooms.map(({ building, room, incidents, appeals, recurring }) => (
+            <tr key={JSON.stringify([building, room])}>
+              <th scope="row">
+                Ауд. {room} {recurring > 0 && <span className="badge recurrence" title={`Повторных волн: ${recurring}`}>↻ Рецидив</span>}
+                <small className="room-building">{building || "Корпус не указан"}</small>
+              </th>
+              <td>{incidents}</td><td>{appeals}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </div> : <p className="muted">Аудитории в обращениях не указаны.</p>}
     </section>
   );
 }
 
 function SqlAnalyst() {
   const [question, setQuestion] = useState("");
-  const [answer, setAnswer] = useState<AnalyticsAnswer>();
+  const [answers, setAnswers] = useState<AnalyticsAnswer[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -100,10 +195,13 @@ function SqlAnalyst() {
     if (busy || value.length < 3) return;
     setQuestion(value);
     setBusy(true);
-    setAnswer(undefined);
+    setAnswers([]);
     setError("");
     try {
-      setAnswer(await api.askAnalytics(value));
+      const queries = value === channelAndRoleQuestion
+        ? [value, "От каких ролей поступают обращения?"]
+        : [value];
+      setAnswers(await Promise.all(queries.map((query) => api.askAnalytics(query))));
     } catch (failure) {
       setError(errorMessage(failure));
     } finally {
@@ -113,10 +211,7 @@ function SqlAnalyst() {
 
   return (
     <section className="panel analytics-panel">
-      <div className="section-heading">
-        <h2 className="analytics-heading-icon"><Database size={20} /> SQL ИИ-Аналитик</h2>
-        {answer && <span className="queue-count">{modeLabels[answer.llm_mode]}</span>}
-      </div>
+      <h2 className="analytics-heading-icon"><Database size={20} /> ИИ-советник ректората</h2>
       <div className="analytics-presets">
         {questions.map((preset) => (
           <button key={preset} type="button" className="button demo" disabled={busy} onClick={() => void ask(preset)}>
@@ -136,9 +231,12 @@ function SqlAnalyst() {
       </form>
       {busy && <p role="status">Выполняем запрос…</p>}
       {error && <p className="error-bar" role="alert">{error}</p>}
-      {answer && (
-        <div className="analytics-result">
-          <p role="status">{answer.answer_summary}</p>
+      {answers.map((answer) => (
+        <div className="analytics-result" key={answer.question}>
+          <div className="analytics-answer-heading">
+            <p role="status">{answer.answer_summary}</p>
+            <span className="analytics-mode" data-mode={answer.llm_mode}>{modeLabels[answer.llm_mode]}</span>
+          </div>
           <div className="analytics-table-scroll">
             <table className="analytics-table">
               <caption className="sr-only">Результаты запроса</caption>
@@ -156,15 +254,15 @@ function SqlAnalyst() {
             <pre><code>{answer.sql}</code></pre>
           </details>
         </div>
-      )}
+      ))}
     </section>
   );
 }
 
-export function ExecutiveDashboard({ revision, importing, onImportDemo }: {
+export function ExecutiveDashboard({ revision, departments }: {
   revision: number;
-  importing: boolean;
-  onImportDemo: () => void;
+  importing?: boolean;
+  departments: DepartmentIn[];
 }) {
   const [snapshot, setSnapshot] = useState<{
     revision: number;
@@ -186,16 +284,32 @@ export function ExecutiveDashboard({ revision, importing, onImportDemo }: {
 
   const data = snapshot?.revision === revision ? snapshot.data : undefined;
   const error = snapshot?.revision === revision ? snapshot.error : undefined;
+  const zeroCounts = { incidents: 0, appeals: 0, critical: 0 };
+  const buildings = new Map(data?.by_building.map((row) => [row.building, row]));
+  for (const building of campusBuildings) {
+    if (!buildings.has(building)) buildings.set(building, { building, ...zeroCounts });
+  }
+  const unitCounts = new Map<string, ExecutiveAnalytics["by_department"][number]>();
+  for (const row of data?.by_department ?? []) {
+    const previous = unitCounts.get(row.department_id) ?? zeroCounts;
+    unitCounts.set(row.department_id, {
+      ...row,
+      incidents: previous.incidents + row.incidents,
+      appeals: previous.appeals + row.appeals,
+      critical: previous.critical + row.critical,
+    });
+  }
+  for (const { id, name } of departments) {
+    unitCounts.set(id, { ...(unitCounts.get(id) ?? zeroCounts), department_id: id, department_name: name });
+  }
 
   return (
-    <main className="frame main-content analytics-page">
+    <main className="frame main-content analytics-page rector-dashboard">
       <div className="workspace-title">
-        <div><h1>Дашборд руководства</h1><p>Обращения, нагрузка и повторные проблемы ЧГУ</p></div>
-        {data?.totals.total_appeals === 0 && (
-          <button type="button" className="button primary" disabled={importing} onClick={onImportDemo}>
-            {importing ? "Импортируем…" : "Загрузить Демо 350"}
-          </button>
-        )}
+        <div>
+          <h1>Ректорат ЧГУ</h1>
+          <p>Стратегическая картина: безопасность, аварийные корпуса, системные рецидивы и эффективность подразделений</p>
+        </div>
       </div>
       {error && (
         <div className="error-bar" role="alert">{error}
@@ -208,26 +322,21 @@ export function ExecutiveDashboard({ revision, importing, onImportDemo }: {
           <dl className="analytics-metrics">
             {(Object.keys(metrics) as (keyof typeof metrics)[]).map((key) => (
               <div key={key} className="metric analytics-metric">
-                <dt>{metrics[key]}</dt><dd>{data.totals[key]}</dd>
+                <dt>{metrics[key]}</dt><dd>{data.totals[key] ?? "—"}</dd>
               </div>
             ))}
           </dl>
           {data.totals.total_appeals > 0 && (
             <>
               <div className="analytics-grid">
+                <DailyChart data={data.by_day ?? []} />
+                <TopRooms rooms={data.top_rooms ?? []} />
+                <AppealBreakdown title="Каналы поступления"
+                  data={(data.by_channel ?? []).map((row) => ({ ...row, label: channelLabels[row.channel] ?? row.channel }))} />
+                <AppealBreakdown title="Роли заявителей"
+                  data={(data.by_author_role ?? []).map((row) => ({ ...row, label: authorRoleLabels[row.author_role] ?? row.author_role }))} />
                 <CountsChart title="Обращения и проблемы по категориям"
                   data={data.by_category.map((row) => ({ ...row, label: row.category }))} />
-                <CountsChart title="Нагрузка на подразделения ЧГУ" showCritical
-                  data={data.by_department.map((row) => ({ ...row, label: row.department_name }))} />
-              </div>
-              <div className="analytics-grid">
-                <section className="panel analytics-panel">
-                  <h2>Проблемные корпуса</h2>
-                  <ul className="analytics-breakdown">
-                    {data.by_building.map((row) => <li key={row.building}><span>{row.building}</span><strong>{row.appeals}</strong></li>)}
-                  </ul>
-                  {!data.by_building.length && <p className="muted">Корпуса в обращениях не указаны.</p>}
-                </section>
                 <section className="panel analytics-panel">
                   <h2>Типы обращений</h2>
                   <ul className="analytics-breakdown">
@@ -237,6 +346,10 @@ export function ExecutiveDashboard({ revision, importing, onImportDemo }: {
                     ))}
                   </ul>
                 </section>
+                <CountsChart title="Объекты ЧГУ" showCritical wideLabels
+                  data={[...buildings.values()].map((row) => ({ ...row, label: row.building }))} />
+                <CountsChart title="Нагрузка на подразделения ЧГУ" showCritical wideLabels
+                  data={[...unitCounts.values()].map((row) => ({ ...row, label: `${row.department_id} · ${row.department_name}` }))} />
               </div>
               <section className="panel analytics-panel">
                 <h2>Повторные и переоткрытые проблемы</h2>

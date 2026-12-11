@@ -5,7 +5,43 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA = """
+APPEAL_COLUMNS = {
+    "author_role": "TEXT NOT NULL DEFAULT 'student'",
+    "channel": "TEXT NOT NULL DEFAULT 'web_form'",
+    "data_origin": "TEXT NOT NULL DEFAULT 'live_intake'",
+}
+INCIDENT_COLUMNS = {
+    "topic": "TEXT NOT NULL DEFAULT 'general'",
+    "related_department_ids": "TEXT NOT NULL DEFAULT '[]'",
+    "related_units_note": "TEXT NOT NULL DEFAULT ''",
+    "route_source_url": "TEXT NOT NULL DEFAULT ''",
+    "route_is_conditional": "INTEGER NOT NULL DEFAULT 0",
+    "route_verification_note": "TEXT NOT NULL DEFAULT ''",
+    "recurrence_label": "TEXT",
+    "is_recurring_wave": "INTEGER NOT NULL DEFAULT 0",
+}
+LEGACY_DEPARTMENT_IDS = (
+    "it_service", "tech_ops", "academic_office", "student_services", "facilities",
+    "science_dept", "ethics_control", "safety_security",
+)
+OFFICIAL_DEPARTMENT_IDS = frozenset(f"D{number:02}" for number in range(1, 15))
+
+
+def _column_definitions(columns):
+    return ",\n    ".join(f"{name} {definition}" for name, definition in columns.items())
+
+
+def upsert_departments(db, departments):
+    db.executemany(
+        """
+        INSERT INTO departments (id, name, data) VALUES (?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data
+        """,
+        ((d.id, d.name, d.model_dump_json()) for d in departments),
+    )
+
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS departments (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL
 );
@@ -25,7 +61,8 @@ CREATE TABLE IF NOT EXISTS appeals (
     is_anonymous INTEGER NOT NULL,
     is_safety_critical INTEGER NOT NULL,
     is_sensitive_conflict INTEGER NOT NULL,
-    clarification_answer TEXT
+    clarification_answer TEXT,
+    {_column_definitions(APPEAL_COLUMNS)}
 );
 CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY,
@@ -53,7 +90,8 @@ CREATE TABLE IF NOT EXISTS incidents (
     reopen_count INTEGER NOT NULL DEFAULT 0,
     superseded_by INTEGER REFERENCES incidents(id),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    {_column_definitions(INCIDENT_COLUMNS)}
 );
 CREATE TABLE IF NOT EXISTS incident_appeals (
     incident_id INTEGER NOT NULL REFERENCES incidents(id),
@@ -114,6 +152,8 @@ class Database:
             connection.close()
 
     def initialize(self, data_dir: Path, load_departments):
+        self.data_dir = data_dir
+        self.load_departments = load_departments
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=30)
         try:
@@ -123,18 +163,37 @@ class Database:
             connection.close()
 
         with self.transaction(write=True) as db:
-            if not db.execute("SELECT 1 FROM departments LIMIT 1").fetchone():
-                db.executemany(
-                    "INSERT INTO departments (id, name, data) VALUES (?, ?, ?)",
-                    (
-                        (department.id, department.name, department.model_dump_json())
-                        for department in load_departments(data_dir / "departments.csv")
-                    ),
+            for table, columns in (("appeals", APPEAL_COLUMNS), ("incidents", INCIDENT_COLUMNS)):
+                existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for name, definition in columns.items():
+                    if name not in existing:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+            departments = self.seed_departments()
+            if OFFICIAL_DEPARTMENT_IDS.issubset(d.id for d in departments):
+                placeholders = ", ".join("?" for _ in LEGACY_DEPARTMENT_IDS)
+                db.execute(
+                    f"""
+                    DELETE FROM departments WHERE id IN ({placeholders})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM incidents WHERE recommended_department_id = departments.id
+                      )
+                    """,
+                    LEGACY_DEPARTMENT_IDS,
                 )
+            upsert_departments(db, departments)
+
             kb_path = data_dir / "kb_regulations.json"
-            if kb_path.exists() and not db.execute("SELECT 1 FROM kb_docs LIMIT 1").fetchone():
+            if kb_path.exists():
                 docs = json.loads(kb_path.read_text(encoding="utf-8"))
                 db.executemany(
-                    "INSERT INTO kb_docs (doc_id, data) VALUES (?, ?)",
+                    """
+                    INSERT INTO kb_docs (doc_id, data) VALUES (?, ?)
+                    ON CONFLICT(doc_id) DO UPDATE SET data = excluded.data
+                    """,
                     ((doc["doc_id"], json.dumps(doc, ensure_ascii=False)) for doc in docs),
                 )
+
+    def seed_departments(self):
+        path = self.data_dir / "departments.csv"
+        return self.load_departments(path) if path.is_file() else []

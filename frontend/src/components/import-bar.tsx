@@ -1,6 +1,6 @@
 "use client";
 
-import { Download, FileUp, FlaskConical, Mail, RotateCcw, Upload, X } from "lucide-react";
+import { Download, FileUp, Files, FlaskConical, RotateCcw, Upload, X } from "lucide-react";
 import { useRef, useState } from "react";
 import type { ImportSource } from "@/lib/api";
 
@@ -44,48 +44,52 @@ function CsvDrop({ label, file, disabled, onChange, optional = false }: {
       />
       <button className="file-pick" type="button" disabled={disabled} onClick={() => input.current?.click()} title={file?.name ?? fieldLabel}>
         <FileUp size={16} aria-hidden="true" />
-        <span>{file?.name ?? label}</span>
+        <span>{file?.name ?? fieldLabel}</span>
       </button>
       {file && <button className="icon-button file-clear" type="button" disabled={disabled} onClick={() => onChange()} aria-label={`Убрать файл ${file.name}`}><X size={15} /></button>}
     </div>
   );
 }
 
-export function ImportBar({ busy, onImport, onReset, onExport, emailCount, onOutbox }: {
+export function ImportBar({ busy, feedback, onImport, onReset, onExport }: {
   busy: boolean;
+  feedback?: { message: string; error?: boolean } | null;
   onImport: (source: ImportSource) => Promise<boolean>;
   onReset: () => void;
   onExport: (format: "csv" | "json") => void;
-  emailCount: number | undefined;
-  onOutbox: () => void;
 }) {
   const [appeals, setAppeals] = useState<File>();
   const [departments, setDepartments] = useState<File>();
 
   return (
-    <section className="toolbar rounded-2xl border bg-white" aria-label="Инструменты рабочего места">
-      <div className="toolbar-group toolbar-files">
+    <div className="data-tools" aria-busy={busy}>
+      <section>
+        <h3>Демонстрационные наборы</h3>
+        <p>Синтетические обращения и справочник подразделений ЧГУ v2.</p>
+        <button type="button" className="button primary" disabled={busy} onClick={() => void onImport({ demo: 500 })}><Files size={16} /> Официальный датасет ЧГУ · 500</button>
+        <button type="button" className="button demo" disabled={busy} onClick={() => void onImport({ demo: 5 })}><FlaskConical size={16} /> Демо 5 (#001–#005)</button>
+      </section>
+      <section>
+        <h3>Импорт CSV</h3>
+        <p>Выберите appeals_v2.csv и при необходимости departments_v2.csv. Прежний формат CSV также поддерживается.</p>
         <CsvDrop label="Обращения CSV" file={appeals} onChange={setAppeals} disabled={busy} />
         <CsvDrop label="Подразделения CSV" optional file={departments} onChange={setDepartments} disabled={busy} />
-        <button type="button" className="button primary" disabled={!appeals || busy} onClick={async () => {
+        <button type="button" className="button" disabled={!appeals || busy} onClick={async () => {
           if (appeals && await onImport({ appeals, departments })) {
             setAppeals(undefined);
             setDepartments(undefined);
           }
         }}><Upload size={15} /> Импорт CSV</button>
-      </div>
-      <div className="toolbar-group toolbar-demo">
-        <button type="button" className="button demo" disabled={busy} onClick={() => void onImport({ demo: 5 })}><FlaskConical size={16} /> Демо 5 (#001–#005)</button>
-        <button type="button" className="button" disabled={busy} onClick={() => void onImport({ demo: 350 })}>Демо 350</button>
-        <button type="button" className="button" disabled={busy} onClick={onReset}><RotateCcw size={15} /> Сбросить стенд</button>
-      </div>
-      <div className="toolbar-group toolbar-export">
-        <button type="button" className="button" disabled={busy} onClick={() => onExport("csv")}><Download size={15} /> Экспорт CSV</button>
-        <button type="button" className="button" disabled={busy} onClick={() => onExport("json")}>Экспорт JSON</button>
-        <button type="button" className="button" onClick={onOutbox}>
-          <Mail size={16} /> Журнал Email <span className="queue-count">{emailCount ?? "—"}</span>
-        </button>
-      </div>
-    </section>
+      </section>
+      <section>
+        <h3>Экспорт карточек проблем</h3>
+        <div className="data-actions">
+          <button type="button" className="button" disabled={busy} onClick={() => onExport("csv")}><Download size={15} /> CSV</button>
+          <button type="button" className="button" disabled={busy} onClick={() => onExport("json")}><Download size={15} /> JSON</button>
+        </div>
+      </section>
+      {feedback && <p className={feedback.error ? "error-bar" : "data-feedback"} role={feedback.error ? "alert" : "status"}>{feedback.message}</p>}
+      <button type="button" className="button data-reset" disabled={busy} onClick={onReset}><RotateCcw size={15} /> Сбросить стенд</button>
+    </div>
   );
 }

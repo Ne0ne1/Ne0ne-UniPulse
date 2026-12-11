@@ -2,14 +2,17 @@
 
 import csv
 import io
+import json
 import sqlite3
 from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.core import pipeline
+from backend.core import llm_gateway, pipeline
+from backend.core.campus import OFFICIAL_CHSU_BUILDINGS
 from backend.core.llm_gateway import get_gateway_config
+from backend.db.database import APPEAL_COLUMNS, INCIDENT_COLUMNS
 from backend.main import ROOT, create_app
 from backend.services import email_notifier
 
@@ -57,9 +60,9 @@ def test_demo_import_and_duplicate_export(client):
     assert client.get("/api/departments").json()
     response = client.post("/api/import/csv?use_demo=true")
     first = response.json()
-    assert first["imported"] > 0
+    assert first["imported"] == 500
     assert first["llm_mode"] == "local_fallback"
-    duplicate = client.post("/api/import/csv?use_demo=true").json()
+    duplicate = client.post("/api/import/csv?use_demo=true&demo_set=350").json()
     assert duplicate["imported"] == 0
     assert duplicate["skipped_duplicates"] == first["imported"]
     assert client.get("/api/analytics/summary").json()["total_appeals"] == first["imported"]
@@ -459,6 +462,7 @@ def test_executive_analytics_and_offline_questions(client):
     ])
     incidents = client.get("/api/incidents").json()
     sensitive = next(item for item in incidents if item["is_sensitive_conflict"])
+    assert client.post(f"/api/incidents/{sensitive['id']}/join").status_code == 409
     group = max(incidents, key=lambda item: item["appeal_count"])
     action(client, group["id"], "confirm")
     for item in (group, sensitive):
@@ -545,3 +549,460 @@ def test_sql_limit_and_column_authorizer(client):
                     "SELECT sql FROM sqlite_master", "SELECT subject FROM notifications_outbox"):
             with pytest.raises(sqlite3.DatabaseError, match="prohibited"):
                 db.execute(sql_agent.validate_sql(sql))
+
+
+def test_v2_official_import_and_executive_queries(client, monkeypatch):
+    files = {}
+    for kind in ("appeals", "departments"):
+        path = ROOT / "data" / f"{kind}_v2.csv"
+        files[f"{kind}_file"] = (path.name, path.read_bytes(), "text/csv")
+    response = client.post("/api/import/csv", files=files)
+    assert response.status_code == 200, response.text
+    assert response.json()["imported"] == 500
+    departments = client.get("/api/departments").json()
+    assert {department["id"] for department in departments} == {f"D{i:02}" for i in range(1, 15)}
+
+    incidents = client.get("/api/incidents").json()
+    conditional = next(i for i in incidents if i["recommended_department_id"] == "D09")
+    assert conditional["route_is_conditional"] and conditional["route_source_url"]
+    assert conditional["route_verification_note"]
+    assert any(i["recommended_department_id"] == "D13" and i["related_department_ids"] == ["D05"]
+               for i in incidents)
+    wave = next(i for i in incidents if i["room"] == "3-21" and i["is_recurring_wave"])
+    wave_detail = detail(client, wave["id"])
+    assert wave_detail["recurrence_label"]
+    assert any(node["type"] == "recurrence" for node in wave_detail["graph"]["nodes"])
+    assert any(node["type"] == "appeal_cluster" for node in wave_detail["graph"]["nodes"])
+    appeal = next(a for i in incidents if i["room"] == "3-21" and i["category"] == "ИТ"
+                  for a in detail(client, i["id"])["appeals"]
+                  if a["author_role"] == "teacher")
+    assert appeal["channel"] in {"web_form", "mobile_form", "email", "staff_intake"}
+    assert appeal["data_origin"] == "synthetic_training_data"
+    assert any(i["room"] == "3-29" and i["is_safety_critical"] for i in incidents)
+
+    pulse_v2 = client.get("/api/campus/pulse").json()
+    assert pulse_v2[0]["room"] == "3-29" and "электробезопасности" in pulse_v2[0]["title"]
+    assert any(item["room"] == "3-21" and item["is_recurring_wave"] for item in pulse_v2)
+    assert client.post("/api/appeals/preview", json={
+        "text": "На Дудаева 17 плохо ловит интернет в холле",
+    }).json()["matching_incident"] is None
+    ucomplex_match = client.post("/api/appeals/preview", json={
+        "text": "Не могу войти в личный кабинет UComplex, ошибка авторизации",
+    }).json()["matching_incident"]
+    assert ucomplex_match and ucomplex_match["recommended_department_id"] == "D11"
+
+    executive = client.get("/api/analytics/executive").json()
+    assert set(OFFICIAL_CHSU_BUILDINGS) == {row["building"] for row in executive["by_building"]}
+    assert executive["totals"]["recurring_waves"] > 0
+    assert executive["totals"]["conditional_routes"] > 0
+    assert executive["by_day"][0]["day"] == "2026-11-24"
+    assert executive["by_day"][-1]["day"] == "2026-12-09"
+    for key in ("by_day", "by_channel", "by_author_role"):
+        assert sum(row["appeals"] for row in executive[key]) == 500
+    assert any(row["room"] == "3-21" and row["recurring"] > 0 for row in executive["top_rooms"])
+
+    action(client, conditional["id"], "status_change", status="resolved")
+    action(client, conditional["id"], "reopen")
+    questions = {
+        "Какие аудитории лидируют по обращениям?": "recurring_waves",
+        "Сколько волн было в 3-21?": "room",
+        "Покажи динамику по дням": "day",
+        "Откуда поступают обращения по каналам?": "channel",
+        "Сколько обращений от преподавателей и студентов?": "author_role",
+        "В каком корпусе больше всего жалоб студентов?": "building",
+        "Какие критические проблемы безопасности у студентов?": "priority",
+        "На какие подразделения больше всего обращений от студентов?": "department_name",
+        "Какие маршруты D09 условные?": "route_is_conditional",
+        "Какие проблемы повторились?": "is_recurring_wave",
+        "Какие есть корпуса?": "building",
+    }
+    for question, column in questions.items():
+        response = client.post("/api/analytics/ask", json={"question": question})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert column in result["columns"] and result["rows"]
+        rows = [dict(zip(result["columns"], row)) for row in result["rows"]]
+        assert not {"text", "raw_text", "redacted_text", "summary"} & set(result["columns"])
+        if question == "Сколько волн было в 3-21?":
+            assert {row["room"] for row in rows} == {"3-21"}
+        if column == "is_recurring_wave":
+            assert any(row["is_recurring_wave"] for row in rows)
+            assert any(row["incident_id"] == conditional["id"] and row["reopen_count"] for row in rows)
+        if column == "route_is_conditional":
+            assert all(row["department_id"] == "D09" and row[column] for row in rows)
+
+    analyze_batch = pipeline.analyze_batch
+
+    def analyze_only_new(appeals, departments, *, use_llm):
+        assert len(appeals) == 1 and not use_llm
+        return analyze_batch(appeals, departments, use_llm=use_llm)
+
+    monkeypatch.setattr(pipeline, "analyze_batch", analyze_only_new)
+    response = client.post("/api/appeals/intake", json={
+        "text": "Перестал работать проектор в аудитории 789", "room": "789", "author_role": "teacher",
+    })
+    assert response.status_code == 200, response.text
+    live_appeal, = detail(client, response.json()["incident_id"])["appeals"]
+    assert (live_appeal["author_role"], live_appeal["channel"], live_appeal["data_origin"]) == (
+        "teacher", "mobile_form", "live_intake",
+    )
+
+
+def test_mobile_preview_pulse_join_and_existing_intake(client, monkeypatch):
+    assert client.post("/api/import/csv?use_demo=true&demo_set=5").status_code == 200
+    payload = {"text": "В аудитории 3-21 снова нет интернета", "author_role": "teacher"}
+    preview = client.post("/api/appeals/preview", json=payload).json()
+    assert preview["topic"] == "wifi_net" and preview["recommended_department_id"] == "D12"
+    match = preview["matching_incident"]
+    assert match["room"] == "3-21" and match["appeal_count"] == 3
+    incident_id = match["id"]
+    assert client.get("/api/analytics/summary").json()["total_appeals"] == 5
+    assert client.post("/api/appeals/preview", json={"text": " x "}).status_code == 422
+    assert client.post("/api/appeals/preview", json={
+        "text": "В 3-29 розетка вываливается из стены",
+    }).json()["is_safety_critical"]
+
+    def unexpected_analysis(*args, **kwargs):
+        pytest.fail("A confirmation or matching intake triggered batch analysis")
+
+    monkeypatch.setattr(pipeline, "analyze_batch", unexpected_analysis)
+    pulse, = client.get("/api/campus/pulse").json()
+    assert pulse["id"] == incident_id and pulse["appeal_count"] == 3
+    assert {"text", "appeals", "summary"}.isdisjoint(pulse)
+    join_url = f"/api/incidents/{incident_id}/join"
+    comment = "Проблема остаётся, контакт private@example.org"
+    response = client.post(join_url, json={"author_role": "teacher", "comment": comment})
+    assert response.status_code == 200, response.text
+    assert response.json()["incident_id"] == incident_id
+    assert response.json()["external_id"].startswith("#UC-")
+    updated = detail(client, incident_id)
+    confirmation = updated["appeals"][-1]
+    assert confirmation["text"] == comment and confirmation["author_role"] == "teacher"
+    assert confirmation["channel"] == "mobile_form"
+    for field in ("building", "room", "category", "intent_type"):
+        assert confirmation[field] == updated[field]
+    assert updated["events"][-1]["event_type"] == "appeal_joined"
+    assert client.get("/api/campus/pulse").json()[0]["appeal_count"] == 4
+    assert "private@example.org" not in client.get("/api/campus/pulse").text
+
+    result = client.post("/api/appeals/intake", json=payload)
+    assert result.status_code == 200 and result.json()["incident_id"] == incident_id
+    assert detail(client, incident_id)["appeal_count"] == 5
+    result = client.post("/api/appeals/intake", json={"text": "В кабинете 3-21 не открывается UComplex"})
+    assert result.status_code == 200 and result.json()["incident_id"] == incident_id
+    assert detail(client, incident_id)["appeals"][-1]["is_disputed"]
+    action(client, incident_id, "status_change", status="resolved")
+    assert client.post(join_url).status_code == 409
+    assert client.post("/api/incidents/9999/join").status_code == 404
+    assert client.get("/api/campus/pulse").json() == []
+    assert client.post("/api/appeals/preview", json=payload).json()["matching_incident"] is None
+
+
+def test_legacy_csv_accepts_cp1251_and_semicolons(client):
+    appeals = (
+        "external_id;timestamp;text;source;is_anonymous\n"
+        'legacy-1;2026-12-10 09:00;"Не работает сеть; пропал интернет";email;да\n'
+    ).encode("cp1251")
+    departments = "id;name\nlegacy_unit;Служба поддержки\n".encode("cp1251")
+    response = client.post("/api/import/csv", files={
+        "appeals_file": ("legacy.csv", appeals),
+        "departments_file": ("departments.csv", departments),
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["imported"] == 1
+    item, = client.get("/api/incidents").json()
+    appeal, = detail(client, item["id"])["appeals"]
+    assert appeal["external_id"] == "legacy-1" and appeal["is_anonymous"]
+    assert appeal["text"] == "Не работает сеть; пропал интернет" and appeal["channel"] == "email"
+    assert any(d["id"] == "legacy_unit" and d["name"] == "Служба поддержки"
+               for d in client.get("/api/departments").json())
+
+
+@pytest.mark.parametrize("content", [
+    b"external_id,text\nlegacy-1,Incomplete",
+    b"appeal_id;created_at;text\nid;2026-12-10 09:00;  ",
+    b"timestamp,text\n2026-12-10 09:00,Extra,field",
+])
+def test_bad_csv_returns_validation_error(client, content):
+    response = client.post("/api/import/csv", files={"appeals_file": ("bad.csv", content)})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert client.get("/api/incidents").json() == []
+
+
+def test_sqlite_migrates_existing_records_and_refreshes_reference_data(client):
+    upload(client, [["old-1", "2026-12-10 09:00", "В 3-21 пропал интернет", "", "", False]],
+           "id,name\nit_service,ИТ-служба прежней версии\n")
+    incident, = client.get("/api/incidents").json()
+    action(client, incident["id"], "route", department_id="it_service")
+    path = client.app.state.repository.db.path
+    with sqlite3.connect(path) as db:
+        for table, columns in (("appeals", APPEAL_COLUMNS), ("incidents", INCIDENT_COLUMNS)):
+            for name in columns:
+                db.execute(f"ALTER TABLE {table} DROP COLUMN {name}")
+        db.execute("DELETE FROM departments WHERE id <> 'it_service'")
+        db.execute("UPDATE kb_docs SET data = '{}' WHERE doc_id = 'reg-01'")
+
+    for _ in range(2):
+        with TestClient(create_app(database_path=path)) as restarted:
+            kept = detail(restarted, incident["id"])
+            assert kept["recommended_department_id"] == "it_service"
+            assert kept["related_department_ids"] == [] and not kept["is_recurring_wave"]
+            old_appeal, = kept["appeals"]
+            assert (old_appeal["author_role"], old_appeal["channel"], old_appeal["data_origin"]) == (
+                "student", "web_form", "live_intake",
+            )
+            assert {"D01", "D14", "it_service"} <= {d["id"] for d in restarted.get("/api/departments").json()}
+        with sqlite3.connect(path) as db:
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            doc, = db.execute("SELECT data FROM kb_docs WHERE doc_id = 'reg-01'").fetchone()
+            assert json.loads(doc)["doc_id"] == "reg-01"
+
+    assert client.post("/api/demo/reset").status_code == 200
+    assert {d["id"] for d in client.get("/api/departments").json()} == {f"D{i:02}" for i in range(1, 15)}
+
+
+def test_v2_startup_prunes_only_unreferenced_legacy_departments(client):
+    upload(
+        client,
+        [["legacy", "2026-12-10 09:00", "В 4-12 не работает вайфай", "", "", False]],
+        "id,name\nit_service,ИТ-служба\nfacilities,Хозяйственная служба\n",
+    )
+    incident, = client.get("/api/incidents").json()
+    action(client, incident["id"], "route", department_id="it_service")
+    path = client.app.state.repository.db.path
+    expected = {f"D{number:02}" for number in range(1, 15)} | {"it_service"}
+    for _ in range(2):
+        with TestClient(create_app(database_path=path)) as restarted:
+            assert {d["id"] for d in restarted.get("/api/departments").json()} == expected
+            assert detail(restarted, incident["id"])["recommended_department_id"] == "it_service"
+        with sqlite3.connect(path) as db:
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_live_incident_state_recomputes_until_human_lock(client):
+    payload = {"text": "В 1-09 снова пропал интернет"}
+    intake_url = "/api/appeals/intake"
+    first = client.post(intake_url, json=payload).json()
+    incident_id = first["incident_id"]
+    join_url = f"/api/incidents/{incident_id}/join"
+    assert first["priority"] == "low"
+    assert "Одиночное обращение" in detail(client, incident_id)["summary"]
+
+    for url, body, count, priority in (
+        (join_url, {}, 2, "medium"),
+        (intake_url, payload, 3, "medium"),
+        (join_url, {}, 4, "high"),
+    ):
+        response = client.post(url, json=body)
+        assert response.status_code == 200 and response.json()["incident_id"] == incident_id
+        assert response.json()["priority"] == priority
+        card = detail(client, incident_id)
+        assert card["appeal_count"] == count
+        assert f"Связанных обращений: {count}." in card["summary"]
+        assert "1-09" in card["summary"]
+        assert "Одиночное обращение" not in card["summary"]
+
+    action(client, incident_id, "confirm")
+    with client.app.state.repository.db.transaction(write=True) as db:
+        db.execute(
+            "UPDATE incidents SET priority = 'low', summary = ?, needs_human_review = 0 WHERE id = ?",
+            ("Сводка сотрудника", incident_id),
+        )
+    disputed = client.post(intake_url, json={"text": "В 1-09 не открывается UComplex"})
+    assert disputed.status_code == 200 and disputed.json()["incident_id"] == incident_id
+    card = detail(client, incident_id)
+    assert card["locked_by_human"]
+    assert card["appeal_count"] == 5
+    assert card["priority"] == "low" and card["summary"] == "Сводка сотрудника"
+    assert card["needs_human_review"] and card["appeals"][-1]["is_disputed"]
+
+
+def test_live_join_preserves_escalation_and_recurrence(client):
+    response = client.post("/api/appeals/intake", json={"text": "В 4-12 холодные батареи"})
+    incident_id = response.json()["incident_id"]
+    with client.app.state.repository.db.transaction(write=True) as db:
+        db.execute(
+            "UPDATE incidents SET priority = 'critical', recurrence_label = ? WHERE id = ?",
+            ("Повтор инцидента от 02.12 (3 обр.)", incident_id),
+        )
+    assert client.post(f"/api/incidents/{incident_id}/join").json()["priority"] == "critical"
+    card = detail(client, incident_id)
+    assert "Связанных обращений: 2." in card["summary"]
+    assert "Повтор инцидента от 02.12" in card["summary"]
+
+
+def test_unknown_intake_uses_ollama_and_persists_classification(client, monkeypatch):
+    calls = []
+
+    def classify(system_prompt, user_prompt, **options):
+        calls.append(user_prompt)
+        assert options["timeout_sec"] == 4
+        return {"topic": "printer", "intent_type": "incident", "is_safety_critical": False, "department_id": "D12"}
+
+    monkeypatch.setattr(get_gateway_config(), "provider", "ollama")
+    monkeypatch.setattr(llm_gateway, "chat_json", classify)
+    for text in ("В 4-12 отключился проектор", "Запах гари из щитка в 4-13"):
+        assert client.post("/api/appeals/intake", json={"text": text}).status_code == 200
+    assert calls == []
+    text = "Иванов Иван Иванович: МФУ жуёт листы"
+    response = client.post("/api/appeals/intake", json={"text": text})
+    assert response.status_code == 200, response.text
+    assert calls == ["[ФИО_СКРЫТО]: МФУ жуёт листы"]
+    card = detail(client, response.json()["incident_id"])
+    assert card["recommended_department_id"] == "D12" and card["category"] == "Оборудование"
+    assert card["appeals"][0]["category"] == card["category"]
+    assert card["appeals"][0]["text"] == text
+
+
+def test_campus_pulse_keeps_the_latest_wave_and_its_time_window(client):
+    dates_and_counts = (("02", 5), ("06", 4), ("08", 3))
+    rows = [
+        (f"wifi-{day}-{minute}", f"2026-12-{day} 09:{minute:02}", "В 3-21 не работает вайфай", "", "", False)
+        for day, count in dates_and_counts for minute in range(count)
+    ]
+    rows.extend(
+        (f"other-{minute}", f"2026-12-08 10:{minute:02}", "В 4-12 не работает вайфай", "", "", False)
+        for minute in range(3)
+    )
+    upload(client, rows)
+
+    pulse = client.get("/api/campus/pulse").json()
+    assert {item["room"] for item in pulse} == {"3-21", "4-12"}
+    latest, = [item for item in pulse if item["room"] == "3-21"]
+    assert latest["is_recurring_wave"] and latest["appeal_count"] == 3
+    assert latest["time_window_label"].startswith("08.12")
+    assert latest["time_window_label"] == detail(client, latest["id"])["time_window_label"]
+
+
+def test_student_detail_exposes_only_public_ticket_fields(client):
+    upload(client, [
+        ("public", "2026-12-10 09:00", "В 4-12 не работает принтер, student@example.org", "", "", False),
+        ("private", "2026-12-10 09:15", "Анонимная жалоба на сотрудника", OFFICIAL_CHSU_BUILDINGS[4], "101", True),
+    ])
+    for incident in client.get("/api/incidents").json():
+        staff = detail(client, incident["id"])
+        student = detail(client, incident["id"], "student")
+        assert student["appeals"] == student["events"] == []
+        assert student["graph"]["nodes"] == student["graph"]["edges"] == []
+        assert student["role_notice"] and student["status"] == staff["status"]
+        assert "student@example.org" not in str(student)
+        if staff["is_sensitive_conflict"]:
+            assert student["title"] == "Обращение"
+            assert student["room"] is None and student["building"] is None
+            assert student["appeal_count"] == 0
+            assert student["recommended_department_name"] == student["time_window_label"] == ""
+        else:
+            assert student["title"] == pipeline.TOPIC_TITLES["printer"]
+            for field in ("category", "priority", "appeal_count", "building", "room",
+                          "time_window_label", "recommended_department_name"):
+                assert student[field] == staff[field]
+
+
+def test_ollama_analytics_executes_only_valid_readonly_sql(client, monkeypatch):
+    upload(client, [("wifi", "2026-12-10 09:00", "В 4-12 пропал интернет", "", "", False)])
+    monkeypatch.setattr(get_gateway_config(), "provider", "ollama")
+    replies = iter([
+        {
+            "sql": "SELECT topic, MIN(created_at) AS first_seen, UPPER(status) AS state FROM incidents GROUP BY topic, status",
+            "answer_summary": "Группы и статусы",
+        },
+        {"sql": "SELECT text FROM appeals", "answer_summary": "Запрещённое поле"},
+        {"sql": "SELECT subject FROM notifications_outbox", "answer_summary": "Проверка прав SQLite"},
+        {"sql": "DROP TABLE incidents", "answer_summary": "Запрещённая команда"},
+        {"sql": "SELECT COUNT(*) FROM", "answer_summary": "Ошибка синтаксиса"},
+        {"sql": "SELECT COUNT(*) FROM incidents"},
+        None,
+    ])
+
+    def chat(system_prompt, user_prompt, **options):
+        assert "incidents(" in system_prompt and "notifications_outbox(" in system_prompt
+        assert "redacted_text" in system_prompt
+        assert "rector@example.org" not in user_prompt
+        assert options == {"timeout_sec": 6, "max_tokens": 260}
+        return next(replies)
+
+    monkeypatch.setattr(llm_gateway, "chat_json", chat)
+    endpoint = "/api/analytics/ask"
+    question = {"question": "Дайте сводку по инцидентам. rector@example.org"}
+    result = client.post(endpoint, json=question).json()
+    assert result["llm_mode"] == "ollama"
+    assert result["columns"] == ["topic", "first_seen", "state"]
+    assert result["rows"][0][0] == "wifi_net" and result["rows"][0][-1] == "DETECTED"
+    assert result["answer_summary"].startswith("Группы и статусы")
+    for _ in range(6):
+        response = client.post(endpoint, json=question)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["llm_mode"] == "local_fallback"
+        assert result["rows"][0][:2] == [1, 1]
+
+
+def test_ollama_sql_reads_depersonalized_locations(client, monkeypatch):
+    upload(client, [
+        ("private", "2026-12-10 09:00", "Анонимная жалоба на сотрудника",
+         "Иванов Иван Иванович", "305", True),
+    ])
+    replies = iter([
+        {"sql": "SELECT building, room FROM incidents", "answer_summary": "Места"},
+        {"sql": "SELECT building, room FROM main.incidents", "answer_summary": "Места"},
+    ])
+    monkeypatch.setattr(get_gateway_config(), "provider", "ollama")
+    monkeypatch.setattr(llm_gateway, "chat_json", lambda *args, **kwargs: next(replies))
+    for mode in ("ollama", "local_fallback"):
+        response = client.post("/api/analytics/ask", json={"question": "Дайте сводку"})
+        assert response.status_code == 200 and response.json()["llm_mode"] == mode
+        assert "Иванов" not in response.text
+        if mode == "ollama":
+            assert response.json()["rows"] == [["Другие корпуса", None]]
+
+
+def test_offline_analytics_filters_buildings_rooms_status_and_disputes(client):
+    assert client.post("/api/import/csv", params={"use_demo": True, "demo_set": 5}).status_code == 200
+    upload(client, [
+        ("dorm", "2026-12-10 09:05", "В общаге выключатель не работает", OFFICIAL_CHSU_BUILDINGS[3], "205", False),
+        ("first", "2026-12-10 09:10", "В 205 холодно", OFFICIAL_CHSU_BUILDINGS[0], "205", False),
+        ("second", "2026-12-10 09:15", "В 305 не работает принтер", OFFICIAL_CHSU_BUILDINGS[1], "305", False),
+    ])
+    incidents = client.get("/api/incidents").json()
+    first = next(item for item in incidents if item["building"] == OFFICIAL_CHSU_BUILDINGS[0])
+    second = next(item for item in incidents if item["building"] == OFFICIAL_CHSU_BUILDINGS[1])
+    action(client, first["id"], "status_change", status="resolved")
+    action(client, second["id"], "status_change", status="in_progress")
+
+    def rows(question):
+        response = client.post("/api/analytics/ask", json={"question": question})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["llm_mode"] == "local_fallback"
+        return [dict(zip(result["columns"], row)) for row in result["rows"]]
+
+    dorm, = rows("Открытые инциденты на Яшина")
+    assert dorm["building"] == OFFICIAL_CHSU_BUILDINGS[3]
+    assert rows("Открытые проблемы в корпусе №1") == []
+    resolved, = rows("Решённые в корпусе 1, аудитория 205")
+    assert resolved["incident_id"] == first["id"]
+    in_progress, = rows("Что в работе в корпусе №2?")
+    assert in_progress["incident_id"] == second["id"]
+    assert {item["room"] for item in rows("Сколько проблем в 205?")} == {"205"}
+    disputed, = rows("Где есть спорные связи на Дудаева?")
+    assert disputed["has_disputed_links"] and disputed["room"] == "3-21"
+    total, = rows("Дайте общую сводку")
+    assert total["appeals"] == 8 and total["resolved_incidents"] == 1
+
+
+def test_benchmark_endpoint_prefers_v2_and_falls_back_to_legacy(client, tmp_path, monkeypatch):
+    response = client.get("/api/benchmark/run")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["dataset_size"] == 500
+    assert result["pairwise_f1"] >= 0.98 and result["routing_accuracy"] >= 0.99
+    assert result["safety_recall"] == 1
+
+    for source, target in (("benchmark_gold.csv", "benchmark_gold.csv"), ("departments_legacy.csv", "departments.csv")):
+        (tmp_path / target).write_bytes((ROOT / "data" / source).read_bytes())
+    monkeypatch.setattr(client.app.state, "data_dir", tmp_path)
+    legacy = client.get("/api/benchmark/run")
+    assert legacy.status_code == 200, legacy.text
+    with (tmp_path / "benchmark_gold.csv").open(encoding="utf-8-sig") as file:
+        assert legacy.json()["dataset_size"] == len(list(csv.DictReader(file)))
