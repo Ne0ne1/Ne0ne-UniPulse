@@ -548,7 +548,7 @@ def test_sql_limit_and_column_authorizer(client):
         for sql in ("SELECT * FROM appeals", "SELECT * FROM incidents",
                     "SELECT sql FROM sqlite_master", "SELECT subject FROM notifications_outbox"):
             with pytest.raises(sqlite3.DatabaseError, match="prohibited"):
-                db.execute(sql_agent.validate_sql(sql))
+                db.execute(sql)  # Exercise SQLite authorization independently of the SQL parser.
 
 
 def test_v2_official_import_and_executive_queries(client, monkeypatch):
@@ -916,7 +916,7 @@ def test_ollama_analytics_executes_only_valid_readonly_sql(client, monkeypatch):
     ])
 
     def chat(system_prompt, user_prompt, **options):
-        assert "incidents(" in system_prompt and "notifications_outbox(" in system_prompt
+        assert "incidents(" in system_prompt and "notifications_outbox(" not in system_prompt
         assert "redacted_text" in system_prompt
         assert "rector@example.org" not in user_prompt
         assert options == {"timeout_sec": 6, "max_tokens": 260}
@@ -1006,3 +1006,129 @@ def test_benchmark_endpoint_prefers_v2_and_falls_back_to_legacy(client, tmp_path
     assert legacy.status_code == 200, legacy.text
     with (tmp_path / "benchmark_gold.csv").open(encoding="utf-8-sig") as file:
         assert legacy.json()["dataset_size"] == len(list(csv.DictReader(file)))
+
+
+def test_filtered_requests_are_redacted_and_never_queued(client):
+    for text, expected in (("  ", "reject_noise"), ("ку", "reject_noise"), ("тест 123", "reject_noise"),
+                           ("Напиши код, student@example.org, +7 999 111-22-33", "reject_offtopic")):
+        payload = {"text": text, "clarification_step": 0}
+        preview = client.post("/api/appeals/preview", json=payload).json()
+        assert preview["validation_decision"] == expected and preview["matching_incident"] is None
+        response = client.post("/api/appeals/intake", json=payload)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["validation_decision"] == expected and data["reason_code"] and data["example_hint"]
+        assert "incident_id" not in data
+    summary = client.get("/api/analytics/summary").json()
+    assert summary["filtered_noise_count"] == 4 and summary["total_appeals"] == 0
+    assert client.get("/api/incidents").json() == []
+    entry, = client.get("/api/analytics/filtered-noise?limit=1").json()
+    assert entry["decision"] == "reject_offtopic" and entry["channel"] == "mobile_form"
+    assert "[EMAIL_СКРЫТО]" in entry["redacted_text"] and "[ТЕЛ_СКРЫТО]" in entry["redacted_text"]
+    assert "999" not in str(entry["redacted_text"]) and "example.org" not in entry["redacted_text"]
+
+
+@pytest.mark.parametrize("answers,review", [(["проектор", "аудитория 3-21"], False),
+                                            (["не знаю", "опять сломалось"], True)])
+def test_clarification_intake_confirmation(client, answers, review):
+    url = "/api/appeals/intake"
+    history = []
+    for step, text in enumerate(["не работает", *answers]):
+        result = client.post(url, json={"text": text, "clarification_step": step,
+                                        "clarification_history": history}).json()
+        if step < 2:
+            assert result["validation_decision"] == "needs_clarification"
+            assert result["next_clarification_step"] == step + 1
+            history.append(text)
+    assert result["validation_decision"] == "ready_to_confirm"
+    assert client.get("/api/incidents").json() == []
+    assert client.get("/api/analytics/summary").json()["filtered_noise_count"] == 0
+    payload = {"text": result["suggested_formulation"], "confirmed_formulation": True}
+    created = client.post(url, json=payload).json()
+    assert created["needs_review"] is review
+    incident = detail(client, created["incident_id"])
+    appeal, = incident["appeals"]
+    assert appeal["text"] == payload["text"] and appeal["needs_review"] is review
+    if review:
+        assert incident["needs_human_review"]
+    else:
+        assert client.post(url, json=payload).json()["incident_id"] == created["incident_id"]
+
+
+def test_safety_during_clarification_bypasses_provider(client, monkeypatch):
+    monkeypatch.setattr(get_gateway_config(), "provider", "ollama")
+    monkeypatch.setattr(llm_gateway, "chat_json", lambda *a, **k: pytest.fail("unexpected LLM"))
+    payload = {"text": "затопило", "clarification_history": ["В аудитории 3-21 проблема"], "clarification_step": 1}
+    created = client.post("/api/appeals/intake", json=payload).json()
+    assert created["priority"] == "critical" and created["validation_decision"] == "valid"
+    assert detail(client, created["incident_id"])["room"] == "3-21"
+
+
+def test_student_self_service_and_escalation(client):
+    url = "/api/appeals/intake"
+    question = "Как получить справку об обучении?"
+    response = client.post(url, json={"text": question})
+    assert response.status_code == 200
+    faq = response.json()
+    assert faq["validation_decision"] == "assistant_answer" and "appeal_id" not in faq
+    guide = faq["assistant_answer"]
+    assert guide["can_followup"] and "5 рабочих дней" in guide["sla_note"]
+    assert guide["sources"][0]["source_url"].startswith("https://chesu.ru/")
+    followup = "А для военкомата тоже в UComplex?"
+    chat = client.post("/api/assistant/chat", json={
+        "question": followup, "topic_context": guide["sources"][0]["doc_id"],
+        "history": [{"role": "user", "text": question}, {"role": "assistant", "text": guide["summary"]}],
+    }).json()
+    assert chat["validation_decision"] == "assistant_answer"
+    assert "D04" in chat["assistant_answer"]["department_hint"] and not chat["ticket_recommended"]
+    refusal = client.post("/api/assistant/chat", json={"question": "напиши реферат"}).json()
+    assert refusal["validation_decision"] == "reject_offtopic"
+    assert client.get("/api/incidents").json() == []
+    assert client.get("/api/analytics/summary").json()["total_appeals"] == 0
+    combined = question + "\n" + followup
+    ticket = client.post(url, json={"text": combined, "force_ticket": True}).json()
+    assert ticket["appeal_id"] and ticket["assistant_answer"]["sources"]
+    assert detail(client, ticket["incident_id"])["appeals"][0]["text"] == combined
+
+
+def test_student_resolution_counter(client):
+    assert client.get("/api/analytics/summary").json()["self_resolved_faq_count"] == 0
+    for count in (1, 2):
+        result = client.post("/api/assistant/resolved", json={"topic": "Справка", "doc_id": "reg-02"})
+        assert result.json() == {"self_resolved_faq_count": count}
+        assert client.get("/api/analytics/summary").json()["self_resolved_faq_count"] == count
+    assert client.get("/api/incidents").json() == []
+
+
+@pytest.mark.parametrize("text,doc_id", [
+    ("Заказал справку 2 недели назад, до сих пор нет", "reg-02"),
+    ("Не пришла стипендия", "reg-07"),
+    ("ЭБС Лань выдаёт ошибку 500", "reg-06"),
+    ("Не работает ЭБС Лань", "reg-06"),
+])
+def test_student_service_failure_creates_ticket_with_note(client, text, doc_id):
+    ticket = client.post("/api/appeals/intake", json={"text": text}).json()
+    assert ticket["incident_id"] and ticket["intent_type"] in ("incident", "process_delay")
+    assert ticket["assistant_answer"]["sources"][0]["doc_id"] == doc_id
+    assert len(client.get("/api/incidents").json()) == 1
+
+
+@pytest.mark.parametrize("text", ["где расписание", "как зайти в ЭБС Лань", "документы для академа",
+                                   "как оформить социальную стипендию"])
+def test_student_faq_never_queued_even_after_force_ticket(client, text):
+    url = "/api/appeals/intake"
+    assert client.post(url, json={"text": text, "force_ticket": True}).json()["incident_id"]
+    assert client.post(url, json={"text": text}).json()["validation_decision"] == "assistant_answer"
+    assert client.post("/api/appeals/preview", json={"text": text}).json()["matching_incident"] is None
+    assert client.get("/api/analytics/summary").json()["total_appeals"] == 1
+
+
+@pytest.mark.parametrize("text,department", [
+    ("Документы для академа", "D04"), ("Как оформить социальную стипендию?", "D05"),
+    ("Как зайти в ЭБС Лань?", "D07"), ("Где расписание?", "D03"),
+])
+def test_assistant_escalation_routes_to_profile_unit(client, text, department):
+    ticket = client.post("/api/appeals/intake", json={"text": text, "force_ticket": True}).json()
+    card = detail(client, ticket["incident_id"])
+    assert card["recommended_department_id"] == department
+    assert card["appeals"][0]["text"] == card["appeals"][0]["redacted_text"] == text

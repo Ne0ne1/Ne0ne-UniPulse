@@ -109,9 +109,11 @@ function VoiceButton({ disabled, onTranscript, onVoice, onUnavailable }: {
 }
 
 export function Composer({
-  draft, error, busy, listening, onDraft, onVoice, onIntake,
+  draft, error, busy, listening, replying, followup, onDraft, onVoice, onIntake,
 }: {
   draft: Draft;
+  replying?: boolean;
+  followup?: boolean;
   error: string;
   busy: boolean;
   listening: boolean;
@@ -123,14 +125,13 @@ export function Composer({
   const [voiceNote, setVoiceNote] = useState("");
   const [photoError, setPhotoError] = useState("");
   const locked = busy || listening;
-  const canSend = !locked && (draft.text.trim().length >= 3 || Boolean(draft.photo));
+  const canSend = !locked && (draft.text.trim().length > 0 || (!replying && !followup && Boolean(draft.photo)));
 
   return (
     <section className="um-page" aria-label="Новое обращение">
       {voiceNote && <p className="um-inline-status" role="status">{voiceNote}</p>}
       {photoError && <p className="um-error" role="alert">{photoError}</p>}
       {error && <p className="um-error" role="alert">{error}</p>}
-      {busy && <p className="um-inline-status" role="status">Отправляем обращение…</p>}
 
       <form
         className="um-compose-clean"
@@ -159,10 +160,10 @@ export function Composer({
           <textarea
             value={draft.text}
             onChange={(event) => onDraft({ text: event.target.value })}
-            placeholder="Опишите проблему или задайте вопрос…"
+            placeholder={followup ? "Задайте уточняющий вопрос…" : replying ? "Ваш ответ…" : "Опишите проблему или задайте вопрос…"}
             disabled={locked}
-            rows={4}
-            aria-label="Опишите проблему"
+            rows={followup ? 2 : 4}
+            aria-label={followup ? "Уточняющий вопрос" : replying ? "Ответ на уточнение" : "Опишите проблему"}
           />
 
           <div className="um-chatgpt-bar">
@@ -207,7 +208,7 @@ export function Composer({
               type="submit"
               className="um-chat-send"
               disabled={!canSend}
-              aria-label="Отправить обращение"
+              aria-label={followup ? "Отправить вопрос" : "Отправить обращение"}
               title="Отправить"
             >
               <ArrowUp size={18} />

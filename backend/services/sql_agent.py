@@ -1,5 +1,6 @@
 """Executive analytics through a read-only SQL sandbox with an offline fallback."""
 
+import json
 import re
 import sqlite3
 from contextlib import closing
@@ -8,15 +9,16 @@ from pathlib import Path
 from time import monotonic
 from typing import get_args
 
-from backend.core import llm_gateway
+from backend.core import llm_gateway, security
 from backend.core.campus import LEGACY_BUILDING_ALIASES, OFFICIAL_CHSU_BUILDINGS
 from backend.core.privacy import redact_pii
-from backend.core.schemas import AuthorRole, IntakeChannel
+from backend.core.schemas import AuthorRole, IntakeChannel, ValidationResult
 
 ROW_LIMIT = 25
 _BLOCKED = re.compile(
     r"\b(?:insert|update|delete|drop|alter|create|replace|attach|detach|pragma|vacuum|"
     r"reindex|analyze|load_extension|raw_text|redacted_text|clarification_answer|"
+    r"sqlite_\w+|filtered_requests|notifications_outbox|audit_logs|assistant_resolutions|"
     r"text|body|recipient|title|summary|note|payload)\b",
     re.IGNORECASE,
 )
@@ -190,7 +192,8 @@ _ALLOWED_FUNCTIONS = frozenset({
     "count", "sum", "coalesce", "length", "trim", "rtrim", "substr",
     "min", "max", "avg", "lower", "upper", "strftime",
 })
-_SCHEMA = "\n".join(f"{table}({', '.join(sorted(columns))})" for table, columns in _ALLOWED_COLUMNS.items())
+_SCHEMA = "\n".join(f"{table}({', '.join(sorted(columns))})" for table, columns in _ALLOWED_COLUMNS.items()
+                    if table != "notifications_outbox")
 _MODEL_VIEWS = {
     "incidents": f"""
         SELECT {", ".join(sorted(_ALLOWED_COLUMNS["incidents"] - {"building", "room"}))},
@@ -218,8 +221,15 @@ _SQL_PROMPT = f"""
 Используй только функции: {", ".join(sorted(_ALLOWED_FUNCTIONS))}.
 Запрещены ПДн и свободные тексты: text, raw_text, redacted_text, clarification_answer,
 title, summary, body, recipient, note, payload и любые столбцы вне схемы.
-Для текущих инцидентов используй superseded_by IS NULL, для открытых также status <> 'resolved'.
+Исключай superseded_by IS NOT NULL. Считай все статусы для «всего», «общее количество» и «зарегистрировано»,
+даже если в вопросе есть «сейчас». Добавляй фильтр по статусу только если его прямо попросили.
+Для «открытых» или «незавершённых» добавь status <> 'resolved'.
 Статусы: detected, routed, accepted, in_progress, verification, resolved, reopened.
+Выполненные дела имеют status = 'resolved'. Критичность: priority = 'critical' OR is_safety_critical = 1.
+Дела считаются по строкам incidents. При соединении используй COUNT(DISTINCT i.id), чтобы избежать дублей.
+«Сколько всего дел сейчас зарегистрировано?» → SELECT COUNT(*) AS total_incidents FROM incidents WHERE superseded_by IS NULL
+«Сколько из зарегистрированных дел выполнено?» → SELECT COUNT(*) AS completed FROM incidents WHERE superseded_by IS NULL AND status = 'resolved'
+Если просят разрез по подразделению, используй recommended_department_id и recommended_department_name.
 Число обращений в инциденте — COUNT(*) по incident_appeals с тем же incident_id.
 Официальные значения building: {"; ".join(OFFICIAL_CHSU_BUILDINGS)}.
 """.strip()
@@ -255,6 +265,7 @@ def validate_sql(sql: str) -> str:
         or not re.match(r"\s*SELECT\b", sql, re.IGNORECASE)
         or any(marker in sql for marker in (";", "--", "/*", "*/", "\x00"))
         or _BLOCKED.search(sql)
+        or re.search(r"\bUNION\s+(?:ALL\s+)?SELECT\b", sql, re.IGNORECASE)
     ):
         raise ValueError("Разрешён только один безопасный запрос SELECT.")
 
@@ -272,6 +283,8 @@ def _authorize(action, table, column, database, source, *, generated=False):
     if action == sqlite3.SQLITE_SELECT:
         return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_READ and table in _ALLOWED_COLUMNS:
+        if generated and table == "notifications_outbox":
+            return sqlite3.SQLITE_DENY
         if generated and table in _MODEL_VIEWS:
             if database != "temp" and source != table:
                 return sqlite3.SQLITE_DENY
@@ -350,8 +363,8 @@ def _execute_readonly(db_path: Path, sql: str, parameters: tuple = (), *, genera
             # sees only the approved projections, including for qualified table names.
             for name, projection in _MODEL_VIEWS.items():
                 db.execute(f"CREATE TEMP VIEW {name} AS {projection}")
-            deadline = monotonic() + 0.5
-            db.set_progress_handler(lambda: monotonic() >= deadline, 1_000)
+        deadline = monotonic() + 0.5
+        db.set_progress_handler(lambda: monotonic() >= deadline, 1_000)
         db.set_authorizer(partial(_authorize, generated=True) if generated else _authorize)
         result = db.execute(sql, parameters)
         columns = [column[0] for column in result.description]
@@ -372,10 +385,52 @@ def _answer(question, heading, sql, columns, rows, mode):
     }
 
 
+def refusal(blocked: ValidationResult) -> dict:
+    # Preserve the existing executive dashboard response shape without echoing the input.
+    return {
+        **blocked.model_dump(), "question": "", "answer_summary": blocked.user_message,
+        "sql": "", "columns": [], "rows": [], "row_count": 0, "llm_mode": "local_fallback",
+    }
+
+
+def _narrate(question, result, *, matching_query):
+    # Only the query output reaches the model. The prose can never be executed.
+    sample = [[cell[:180] if isinstance(cell, str) else cell for cell in row[:12]]
+              for row in result["rows"][:12]]
+    evidence = json.dumps({
+        "question": redact_pii(question)[0],
+        "columns": result["columns"][:12],
+        "rows": sample,
+        "is_sample": len(result["rows"]) > len(sample),
+        "matching_query": matching_query,
+    }, ensure_ascii=False)
+    if len(evidence) > 4000:
+        return result
+    with llm_gateway.local_generation_budget():
+        reply = llm_gateway.chat_json(
+            'Ответь по-русски на аналитический вопрос о ЧГУ. Используй только значения из таблицы. '
+            'Если результат является выборкой, не выдавай сумму выборки за итог по вузу. '
+            'Ноль — это значение, отсутствие строк — это отсутствие совпадений. '
+            'При matching_query=false прямо скажи, что точный срез недоступен, '
+            'и кратко опиши доступные данные. Верни JSON {"answer":"1–3 коротких предложения без Markdown"}.',
+            evidence, timeout_sec=4, max_tokens=170,
+        )
+    answer = reply.get("answer") if reply else None
+    if (isinstance(reply, llm_gateway.JsonAnswer) and isinstance(answer, str)
+            and 1 <= len(answer.strip()) <= 700 and not security.contains_prompt_leak(answer)):
+        return result | {"answer_summary": redact_pii(answer.strip())[0],
+                         "llm_mode": reply.mode, "model": reply.model}
+    return result
+
+
 def ask(db_path: Path, question: str) -> dict:
+    if blocked := security.check_input(question):
+        return refusal(blocked)
     mode = llm_gateway.get_gateway_config().active_mode()
+    proposal = None
     if mode != "local_fallback":
-        proposal = llm_gateway.chat_json(_SQL_PROMPT, redact_pii(question)[0], timeout_sec=6, max_tokens=260)
+        with llm_gateway.local_generation_budget():
+            proposal = llm_gateway.chat_json(_SQL_PROMPT, redact_pii(question)[0], timeout_sec=6, max_tokens=260)
         if (
             isinstance(proposal, dict)
             and proposal.keys() == {"sql", "answer_summary"}
@@ -389,9 +444,17 @@ def ask(db_path: Path, question: str) -> dict:
                 pass
             else:
                 heading = " ".join(redact_pii(proposal["answer_summary"])[0].split())[:160].rstrip(".")
-                return _answer(question, heading or "Результат анализа", sql, columns, rows, mode)
+                result = _answer(question, heading or "Результат анализа", sql, columns, rows, mode)
+                if isinstance(proposal, llm_gateway.JsonAnswer) and proposal.mode == "ollama":
+                    return _narrate(question, result | {"model": proposal.model}, matching_query=True)
+                return result
 
     query, heading, parameters = _offline_query(question)
-    sql = validate_sql(query)
+    # This fixed report is the only trusted query that aggregates outbox trigger types.
+    # No model output or user text is ever interpolated into it.
+    sql = f"{SLA_COUNTS.strip()}\nLIMIT {ROW_LIMIT}" if query == SLA_COUNTS else validate_sql(query)
     columns, rows = _execute_readonly(db_path, sql, parameters)
-    return _answer(question, heading, sql, columns, rows, "local_fallback")
+    result = _answer(question, heading, sql, columns, rows, "local_fallback")
+    if isinstance(proposal, llm_gateway.JsonAnswer) and proposal.mode == "ollama":
+        return _narrate(question, result, matching_query=False)
+    return result

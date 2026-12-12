@@ -6,11 +6,28 @@ from contextlib import contextmanager
 from pathlib import Path
 
 APPEAL_COLUMNS = {
+    "applicant_email": "TEXT",
+    "needs_review": "INTEGER NOT NULL DEFAULT 0",
     "author_role": "TEXT NOT NULL DEFAULT 'student'",
     "channel": "TEXT NOT NULL DEFAULT 'web_form'",
     "data_origin": "TEXT NOT NULL DEFAULT 'live_intake'",
 }
 INCIDENT_COLUMNS = {
+    "assigned_to_id": "TEXT",
+    "assigned_to_name": "TEXT",
+    "assigned_at": "TEXT",
+    "claim_expires_at": "TEXT",
+    "resolved_at": "TEXT",
+    "resolved_by_id": "TEXT",
+    "resolved_by_name": "TEXT",
+    "resolution_summary": "TEXT",
+    "complexity_level": "TEXT CHECK (complexity_level IN ('low', 'medium', 'high'))",
+    "resolution_notification_id": "INTEGER",
+    "post_close_questions": "TEXT NOT NULL DEFAULT '[]'",
+    "previous_incident_id": "INTEGER REFERENCES incidents(id)",
+    "is_possible_recurrence": "INTEGER NOT NULL DEFAULT 0",
+    "executive_owner_role": "TEXT CHECK (executive_owner_role IN ('director', 'vice_rector', 'rector'))",
+    "clarification_note": "TEXT",
     "topic": "TEXT NOT NULL DEFAULT 'general'",
     "related_department_ids": "TEXT NOT NULL DEFAULT '[]'",
     "related_units_note": "TEXT NOT NULL DEFAULT ''",
@@ -20,6 +37,8 @@ INCIDENT_COLUMNS = {
     "recurrence_label": "TEXT",
     "is_recurring_wave": "INTEGER NOT NULL DEFAULT 0",
 }
+OUTBOX_COLUMNS = {"staff_only": "INTEGER NOT NULL DEFAULT 0"}
+STAFF_SESSION_COLUMNS = {"building_scope": "TEXT"}
 LEGACY_DEPARTMENT_IDS = (
     "it_service", "tech_ops", "academic_office", "student_services", "facilities",
     "science_dept", "ethics_control", "safety_security",
@@ -44,6 +63,20 @@ def upsert_departments(db, departments):
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS departments (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assistant_resolutions (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    topic TEXT,
+    doc_id TEXT
+);
+CREATE TABLE IF NOT EXISTS filtered_requests (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    redacted_text TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('reject_noise', 'reject_offtopic')),
+    reason_code TEXT NOT NULL,
+    channel TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS appeals (
     id INTEGER PRIMARY KEY,
@@ -123,9 +156,36 @@ CREATE TABLE IF NOT EXISTS notifications_outbox (
     status TEXT NOT NULL,
     error_message TEXT,
     trigger_type TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    {_column_definitions(OUTBOX_COLUMNS)}
 );
 CREATE INDEX IF NOT EXISTS notifications_outbox_incident ON notifications_outbox(incident_id, id);
+CREATE TABLE IF NOT EXISTS staff_sessions (
+    token_digest TEXT PRIMARY KEY,
+    profile TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    is_demo_session INTEGER NOT NULL DEFAULT 1,
+    {_column_definitions(STAFF_SESSION_COLUMNS)}
+);
+CREATE TABLE IF NOT EXISTS case_help_requests (
+    id INTEGER PRIMARY KEY,
+    incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+    requested_by_id TEXT NOT NULL,
+    requested_by_name TEXT NOT NULL,
+    target_department_id TEXT NOT NULL,
+    note TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS case_help_incident ON case_help_requests(incident_id, status);
+CREATE INDEX IF NOT EXISTS case_help_target ON case_help_requests(target_department_id, status);
+CREATE TABLE IF NOT EXISTS case_post_close_answers (
+    incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+    question_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    PRIMARY KEY (incident_id, question_id)
+);
 CREATE TABLE IF NOT EXISTS kb_docs (
     doc_id TEXT PRIMARY KEY, data TEXT NOT NULL
 );
@@ -163,11 +223,21 @@ class Database:
             connection.close()
 
         with self.transaction(write=True) as db:
-            for table, columns in (("appeals", APPEAL_COLUMNS), ("incidents", INCIDENT_COLUMNS)):
+            for table, columns in (
+                ("appeals", APPEAL_COLUMNS), ("incidents", INCIDENT_COLUMNS), ("notifications_outbox", OUTBOX_COLUMNS),
+                ("staff_sessions", STAFF_SESSION_COLUMNS),
+            ):
                 existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
                 for name, definition in columns.items():
                     if name not in existing:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                        if name == "claim_expires_at":
+                            db.execute("""
+                                UPDATE incidents SET claim_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ',
+                                    assigned_at, CASE WHEN is_safety_critical = 1 OR priority = 'critical'
+                                                     THEN '+20 minutes' ELSE '+30 minutes' END)
+                                WHERE assigned_to_id IS NOT NULL AND status IN ('in_progress', 'verification')
+                            """)
 
             departments = self.seed_departments()
             if OFFICIAL_DEPARTMENT_IDS.issubset(d.id for d in departments):

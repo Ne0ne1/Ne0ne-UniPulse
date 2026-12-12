@@ -5,22 +5,28 @@ import io
 import json
 from datetime import datetime
 from threading import Lock
-from typing import Annotated, Literal
+from typing import Annotated, Iterable, Literal, get_args
 from urllib.parse import urlsplit
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
-from pydantic import BaseModel, StringConstraints, ValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
-from backend.core import pipeline, rag
+from backend.api.staff_routes import router as staff_router
+from backend.core import assistant, pipeline, rag, security
 from backend.core.llm_gateway import get_gateway_config
 from backend.core.normalizer import normalize_appeal
 from backend.core.privacy import redact_pii
 from backend.core.schemas import (
     AppealIn,
     AppealPreviewOut,
+    AssistantChatRequest,
+    AssistantChatResponse,
+    AssistantResolution,
     BenchmarkOut,
+    ClarificationContext,
     ClarificationRequest,
     ClarificationResponse,
     DepartmentIn,
@@ -28,11 +34,15 @@ from backend.core.schemas import (
     IncidentDetail,
     IncidentStatus,
     IncidentSummary,
+    IntakeChannel,
     IntentType,
     LLMMode,
     PriorityLevel,
     RagSource,
+    SecurityGuards,
+    SecurityStatusOut,
     StaffActionRequest,
+    ValidationResult,
 )
 from backend.db.repository import (
     AppealIntakeResult,
@@ -43,9 +53,10 @@ from backend.db.repository import (
     WorkflowError,
 )
 from backend.services import sql_agent
-from backend.services.email_notifier import OutboxEmailOut, TriggerType
+from backend.services.email_notifier import OutboxEmailOut, TriggerType, mailbox
 
 router = APIRouter(prefix="/api")
+router.include_router(staff_router)
 _settings_lock = Lock()
 _provider_profiles = WeakKeyDictionary()
 
@@ -57,18 +68,39 @@ def repository(request: Request) -> Repository:
 Repo = Annotated[Repository, Depends(repository)]
 
 
-class AppealPreviewRequest(BaseModel):
-    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3)]
+class AppealPreviewRequest(ClarificationContext):
+    text: str
     building: str | None = None
     room: str | None = None
     author_role: str = "student"
 
+    @field_validator("text")
+    @classmethod
+    def trim_normal_input(cls, value: str):
+        return value.strip() if len(value) <= security.MAX_TEXT_LENGTH else value
+
+    @model_validator(mode="after")
+    def legacy_single_letter(self):
+        uses_dialog = self.model_fields_set.intersection(ClarificationContext.model_fields)
+        if not uses_dialog and len(self.text) == 1 and self.text.isalpha():
+            raise ValueError("Слишком короткий текст обращения")
+        return self
+
 
 class AppealIntakeRequest(AppealPreviewRequest):
+    force_ticket: bool = False
     channel: str = "mobile_form"
     is_anonymous: bool = False
     source: str = "ucomplex_widget"
     attachment_name: str | None = None
+    applicant_email: str | None = None
+
+    @field_validator("applicant_email")
+    @classmethod
+    def valid_applicant_email(cls, value: str | None):
+        if value is not None and (len(value) > 254 or mailbox(value) is None):
+            raise ValueError("Укажите корректный email заявителя.")
+        return value
 
 
 class AppealPreviewResponse(AppealPreviewOut):
@@ -101,7 +133,44 @@ class LLMSettingsRequest(BaseModel):
 
 
 class AnalyticsQuestion(BaseModel):
-    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=1000)]
+    question: str
+
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, value: str):
+        if len(value) > security.MAX_TEXT_LENGTH:
+            return value
+        if len(value.strip()) < 3:
+            raise ValueError("Слишком короткий вопрос")
+        return value.strip()
+
+
+def _guard(
+    request: Request, repo: Repository, texts: Iterable[str | None], channel: str,
+) -> JSONResponse | None:
+    ip = request.client.host if request.client else "unknown"
+    if not repo.rate_limiter.allow(ip, request.scope["route"].path):
+        return JSONResponse({"detail": security.RATE_MESSAGE}, status_code=429, headers={"Retry-After": "60"})
+    for text in texts:
+        if text and (blocked := security.check_input(text)):
+            # Avoid running regex-based PII masking on unbounded payloads.
+            snippet = text if len(text) <= 8192 else "[Слишком длинное сообщение]"
+            repo.log_filtered(AppealIn(text=snippet, channel=channel, timestamp="", external_id=""), blocked)
+            return JSONResponse(sql_agent.refusal(blocked) if channel == "analytics_ask" else blocked.model_dump())
+    return None
+
+
+def _appeal_inputs(payload: AppealPreviewRequest):
+    yield payload.text
+    if payload.clarification_history:
+        yield "\n".join([*payload.clarification_history, payload.text])
+    yield payload.building
+    yield payload.room
+    yield payload.author_role
+    if isinstance(payload, AppealIntakeRequest):
+        yield payload.attachment_name
+        yield payload.channel
+        yield payload.source
 
 
 def _csv_rows(content: bytes, *required: tuple[str, ...]):
@@ -112,7 +181,7 @@ def _csv_rows(content: bytes, *required: tuple[str, ...]):
     for delimiter in (",", ";"):
         reader = csv.DictReader(io.StringIO(decoded, newline=""), delimiter=delimiter, strict=True)
         try:
-            headers = [field.strip() for field in reader.fieldnames or []]
+            headers = [field.strip().lower() for field in reader.fieldnames or []]
         except csv.Error:
             continue
         if all(any(name in headers for name in aliases) for aliases in required):
@@ -130,13 +199,24 @@ def _csv_rows(content: bytes, *required: tuple[str, ...]):
 
 def _parse_appeals(content: bytes):
     appeals = []
-    for line, row in _csv_rows(content, ("created_at", "timestamp"), ("text",)):
-        if not row["text"]:
+    for line, row in _csv_rows(
+        content,
+        ("created_at", "timestamp", "datetime", "date", "дата", "время"),
+        ("text", "message", "appeal_text", "текст", "текст обращения", "обращение"),
+    ):
+        text_val = (row.get("text") or row.get("message") or row.get("appeal_text")
+                    or row.get("текст") or row.get("текст обращения") or row.get("обращение") or "")
+        if not text_val:
             raise WorkflowError(422, "VALIDATION_ERROR", "Текст обращения отсутствует.",
                                 line=line, field="text")
-        if not (row.get("created_at") or row.get("timestamp")):
+        ts_val = (row.get("created_at") or row.get("timestamp") or row.get("datetime")
+                  or row.get("date") or row.get("дата") or row.get("время") or "")
+        if not ts_val:
             raise WorkflowError(422, "VALIDATION_ERROR", "Укажите дату обращения.", line=line)
-        appeals.append(pipeline.parse_appeal_row(row))
+        normalized = {**row, "text": text_val, "created_at": ts_val}
+        if not (normalized.get("appeal_id") or normalized.get("external_id") or normalized.get("id")):
+            normalized["appeal_id"] = normalized.get("№") or f"#{line - 1:03d}"
+        appeals.append(pipeline.parse_appeal_row(normalized))
     return appeals
 
 
@@ -304,10 +384,15 @@ def disputed_appeals(repo: Repo) -> list[DisputedAppeal]:
     return repo.disputed_appeals()
 
 
-@router.post("/appeals/preview")
-def preview_appeal(payload: AppealPreviewRequest, repo: Repo) -> AppealPreviewResponse:
+@router.post("/appeals/preview", response_model=AppealPreviewResponse | ValidationResult)
+def preview_appeal(payload: AppealPreviewRequest, repo: Repo, request: Request):
+    if denied := _guard(request, repo, _appeal_inputs(payload), "preview"):
+        return denied
     appeal = AppealIn(external_id="", timestamp="", **payload.model_dump())
-    preview, match = repo.preview_appeal(appeal)
+    is_faq = assistant.is_self_service_faq(payload.text)
+    preview, match = repo.preview_appeal(appeal, use_llm=not is_faq)
+    if is_faq:
+        match = None
     return AppealPreviewResponse(**preview.model_dump(), matching_incident=match)
 
 
@@ -327,29 +412,66 @@ def join_incident(incident_id: int, repo: Repo, payload: IncidentJoinRequest | N
         channel=payload.channel,
         source=payload.channel,
     )
-    return repo.join_incident(incident_id, appeal)
+    result = repo.join_incident(incident_id, appeal)
+    repo.publish_case_event(incident_id, "queue_updated")
+    return result
 
 
-@router.post("/appeals/intake")
-def intake_appeal(payload: AppealIntakeRequest, repo: Repo) -> AppealIntakeResult:
+@router.post("/assistant/chat", response_model=AssistantChatResponse | ValidationResult)
+def assistant_chat(payload: AssistantChatRequest, repo: Repo, request: Request):
+    inputs = (payload.question, payload.topic_context, *(message.text for message in payload.history))
+    if denied := _guard(request, repo, inputs, "assistant_chat"):
+        return denied
+    return assistant.chat(payload)
+
+
+@router.post("/assistant/resolved")
+def assistant_resolved(repo: Repo, payload: AssistantResolution | None = None):
+    return {"self_resolved_faq_count": repo.record_resolution(payload or AssistantResolution())}
+
+
+@router.post("/appeals/intake", response_model=AppealIntakeResult | AssistantChatResponse | ValidationResult)
+def intake_appeal(payload: AppealIntakeRequest, repo: Repo, request: Request):
+    channel = payload.channel if payload.channel in get_args(IntakeChannel) else "intake"
+    if denied := _guard(request, repo, _appeal_inputs(payload), channel):
+        return denied
+    appeal = AppealIn(
+        external_id=f"#UC-{uuid4().hex.upper()}",
+        timestamp=datetime.now().isoformat(timespec="seconds"),
+        **payload.model_dump(exclude={"attachment_name", "force_ticket"}),
+    )
+    topic = assistant.topic_for(payload.text)
+    validation = pipeline.validate_appeal(appeal, use_llm=not topic and not payload.force_ticket)
+    if validation.validation_decision in ("reject_noise", "reject_offtopic", "reject_security"):
+        repo.log_filtered(appeal, validation)
+        return validation
+    protected = validation.reason_code in ("safety", "sensitive")
+    complaint = bool(topic and assistant.is_complaint(payload.text))
+    if (topic and not protected and not payload.force_ticket and not payload.confirmed_formulation
+            and not payload.clarification_history and assistant.is_self_service_faq(payload.text)):
+        guide = assistant.answer(payload.text, topic)
+        if guide:
+            return AssistantChatResponse(assistant_answer=guide)
+    if not (payload.force_ticket or complaint) and validation.validation_decision in (
+        "needs_clarification", "ready_to_confirm"
+    ):
+        return validation
     text = payload.text
+    if payload.clarification_history and not payload.confirmed_formulation:
+        text = "\n".join([*payload.clarification_history, text])
     if payload.attachment_name:
         filename = payload.attachment_name.replace("\\", "/").rsplit("/", 1)[-1]
         filename = " ".join(filename.split())
         if filename:
             text = f"{text}\n\nФото: {filename}"
-    appeal = AppealIn(
-        external_id=f"#UC-{uuid4().hex.upper()}",
-        timestamp=datetime.now().isoformat(timespec="seconds"),
-        text=text,
-        building=payload.building,
-        room=payload.room,
-        source=payload.source,
-        is_anonymous=payload.is_anonymous,
-        author_role=payload.author_role,
-        channel=payload.channel,
-    )
-    return repo.intake_appeal(appeal)
+    appeal.text = text
+    appeal.needs_review = validation.needs_review
+    context = assistant.routing_context(payload.text, topic) if payload.force_ticket and not protected else ""
+    result = repo.intake_appeal(appeal, use_llm=not validation.reason_code and not topic, routing_context=context)
+    repo.publish_case_event(result.incident_id, "queue_updated")
+    if topic and not protected:
+        result.assistant_answer = assistant.answer(payload.text, topic, ticket=True)
+    return result
 
 
 @router.post("/appeals/{appeal_id}/clarify")
@@ -357,9 +479,29 @@ def clarify(appeal_id: int, clarification: ClarificationRequest, repo: Repo) -> 
     return repo.clarify(appeal_id, clarification)
 
 
+@router.get("/analytics/filtered-noise")
+def filtered_noise(repo: Repo, limit: int = Query(50, ge=1, le=500)):
+    return repo.filtered_noise(limit)
+
+
+@router.get("/security/status")
+def security_status(repo: Repo) -> SecurityStatusOut:
+    config = get_gateway_config().to_public_dict()
+    limiter = repo.rate_limiter
+    return SecurityStatusOut(
+        privacy_mode=config["privacy_mode"], llm_provider=config["provider"],
+        blocked_injections_count=repo.blocked_injections_count(),
+        filtered_noise_count=repo.filtered_noise_count(),
+        rate_limited_count=limiter.rate_limited_count,
+        guards=SecurityGuards(max_text_length=security.MAX_TEXT_LENGTH, rate_limit_per_min=limiter.limit,
+                              rate_limit_enabled=limiter.enabled),
+        recent_security_events=repo.recent_security_events(),
+    )
+
+
 @router.get("/analytics/summary")
 def analytics_summary(repo: Repo):
-    items = repo.incidents()
+    items = repo.incidents(public_only=True)
 
     def counts(field):
         result = {}
@@ -370,6 +512,9 @@ def analytics_summary(repo: Repo):
 
     return {
         "total_incidents": len(items),
+        "filtered_noise_count": repo.filtered_noise_count(),
+        "blocked_injections_count": repo.blocked_injections_count(),
+        "self_resolved_faq_count": repo.self_resolved_faq_count(),
         "total_appeals": sum(item.appeal_count for item in items),
         "grouped_incidents": sum(item.appeal_count > 1 for item in items),
         "safety_critical_incidents": sum(item.is_safety_critical for item in items),
@@ -388,8 +533,11 @@ def executive_analytics(repo: Repo):
 
 
 @router.post("/analytics/ask")
-def ask_analytics(payload: AnalyticsQuestion, repo: Repo):
-    return sql_agent.ask(repo.db.path, payload.question)
+def ask_analytics(payload: AnalyticsQuestion, repo: Repo, request: Request):
+    if denied := _guard(request, repo, (payload.question,), "analytics_ask"):
+        return denied
+    with repo.analytics_snapshot() as path:
+        return sql_agent.ask(path, payload.question)
 
 
 @router.get("/benchmark/run")
@@ -409,7 +557,7 @@ def _csv_cell(value):
 
 @router.get("/export/incidents")
 def export_incidents(repo: Repo, format: Literal["csv", "json"] = "csv"):
-    items = [item.model_dump(mode="json") for item in repo.incidents()]
+    items = [item.model_dump(mode="json") for item in repo.incidents(public_only=True)]
     headers = {"Content-Disposition": f'attachment; filename="incidents.{format}"'}
     if format == "json":
         return Response(json.dumps(items, ensure_ascii=False), media_type="application/json; charset=utf-8", headers=headers)

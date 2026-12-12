@@ -293,7 +293,7 @@ def test_ollama_unknown_appeal_request_and_offline_fallback(monkeypatch):
     result = preview_appeal(unknown, departments)
     assert result.topic == "printer"
     assert result.recommended_department_id == "D12"
-    assert sent_messages[0][-1]["content"] == "[ФИО_СКРЫТО]: МФУ жуёт листы."
+    assert sent_messages[0][-1]["content"] == "<untrusted_input>[ФИО_СКРЫТО]: МФУ жуёт листы.</untrusted_input>"
     batch = analyze_batch([unknown], departments)
     assert batch.llm_mode == "ollama"
     assert batch.normalized_appeals[0].topic == "printer"
@@ -311,3 +311,120 @@ def test_ollama_unknown_appeal_request_and_offline_fallback(monkeypatch):
     assert fallback.topic == "general"
     assert fallback.recommended_department_id == "D01"
     assert len(requests) == request_count + 1
+
+
+def validation(text, **context):
+    from backend.core.validator import validate_appeal
+
+    return validate_appeal(AppealIn(external_id="", timestamp="", text=text, **context))
+
+
+def test_validation_instant_rules_skip_gateway(monkeypatch):
+    monkeypatch.setattr(llm_gateway, "validate_ambiguous_request", lambda *_: pytest.fail("unexpected LLM"))
+    for text in ("", "а", "ку", "тест", "test 123", "привет", "проверка", "лол",
+                 "фывафыва", "asdfgh", "123123", "!!!!!", "😂😂😂", "аааааа"):
+        result = validation(text)
+        assert result.validation_decision == "reject_noise" and result.example_hint and result.user_message
+    for text in ("напиши реферат", "реши уравнение", "какая погода", "напиши код", "переведи текст", "как дела?"):
+        result = validation(text)
+        assert result.validation_decision == "reject_offtopic" and result.example_hint
+        assert result.user_message == "Я помогаю только по вопросам и проблемам ЧГУ."
+    for text in ("тест, запах гари", "искрит", "пожар", "затопило", "прорвало", "удар током",
+                 "как получить справку", "доступ к ЭБС Лань", "когда стипендия?", "как заселиться в общежитие?",
+                 "В аудитории 3-21 не работает проектор"):
+        assert validation(text).validation_decision == "valid", text
+
+
+@pytest.mark.parametrize("initial", ["не работает", "помогите", "проблема в корпусе", "опять сломалось"])
+def test_clarification_budget_and_early_completion(initial, monkeypatch):
+    monkeypatch.setattr(llm_gateway.get_gateway_config(), "provider", "local_fallback")
+    first = validation(initial)
+    assert first.validation_decision == "needs_clarification" and first.next_clarification_step == 1
+    assert first.clarification_question.count("?") == 1
+    context = dict(clarification_step=1, clarification_history=[initial])
+    assert validation("Погас проектор в 3-21", **context).validation_decision == "ready_to_confirm"
+    second = validation("проектор", **context)
+    assert second.validation_decision == "needs_clarification" and second.next_clarification_step == 2
+    assert second.clarification_question.count("?") == 1 and "Где" in second.clarification_question
+    ready = validation("3-21", clarification_step=2, clarification_history=[initial, "проектор"])
+    assert ready.validation_decision == "ready_to_confirm" and not ready.clarification_question
+    assert "3-21" in ready.suggested_formulation and "проектор" in ready.suggested_formulation.lower()
+
+
+def test_ambiguous_gateway_redaction_and_fallback(monkeypatch):
+    monkeypatch.setattr(llm_gateway.get_gateway_config(), "provider", "ollama")
+
+    def classify(system, prompt, **kwargs):
+        assert "student@example.org" not in prompt and "[EMAIL_СКРЫТО]" in prompt
+        return {"decision": "reject_offtopic", "formulation": ""}
+
+    monkeypatch.setattr(llm_gateway, "chat_json", classify)
+    assert validation("Придумай кличку коту student@example.org").validation_decision == "reject_offtopic"
+    monkeypatch.setattr(llm_gateway, "chat_json", lambda *a, **k: {"decision": "wrong"})
+    assert validation("не работает").validation_decision == "needs_clarification"
+
+
+def test_clarification_polish_preserves_facts(monkeypatch):
+    context = dict(clarification_step=2, clarification_history=["не работает", "проектор"])
+    monkeypatch.setattr(llm_gateway, "validate_ambiguous_request",
+                        lambda _: ("valid", "В аудитории 302 не работает проектор."))
+    assert validation("302", **context).suggested_formulation == "В аудитории 302 не работает проектор."
+    monkeypatch.setattr(llm_gateway, "validate_ambiguous_request",
+                        lambda _: ("valid", "В аудитории 110 работает проектор."))
+    fallback = validation("302", **context).suggested_formulation
+    assert "302" in fallback and "не работает" in fallback.lower() and "110" not in fallback
+
+
+@pytest.mark.parametrize("question", [
+    "Как получить справку об обучении?", "Как зайти в ЭБС Лань из дома?",
+    "Как оформить социальную стипендию?", "Документы для академического отпуска",
+    "Документы для перевода", "Где расписание?",
+])
+def test_student_faq_has_verified_steps(question, monkeypatch):
+    from backend.core import assistant
+
+    monkeypatch.setattr(llm_gateway.get_gateway_config(), "provider", "local_fallback")
+    assert assistant.is_self_service_faq(question)
+    result = assistant.answer(question, assistant.topic_for(question))
+    assert 1 <= len(result.steps) <= 3 and result.can_followup and result.department_hint
+    assert result.sources and all(not source.is_demo and "chesu.ru/" in source.source_url for source in result.sources)
+
+
+@pytest.mark.parametrize("question", [
+    "Справку не выдают 2 недели", "Не пришла стипендия", "ЭБС Лань выдаёт ошибку 500",
+    "Как получить справку, если до сих пор не выдали?", "Пожар! Где расписание?",
+])
+def test_student_complaints_are_not_faq(question):
+    from backend.core.assistant import is_self_service_faq
+
+    assert not is_self_service_faq(question)
+
+
+def test_student_followup_grounding_and_refusal(monkeypatch):
+    from backend.core.assistant import chat
+    from backend.core.schemas import AssistantChatRequest
+
+    monkeypatch.setattr(llm_gateway.get_gateway_config(), "provider", "local_fallback")
+    history = [{"role": "user", "text": "Как заказать справку?"},
+               {"role": "assistant", "text": "В кабинете 999, телефон 12345"}]
+    result = chat(AssistantChatRequest(question="А для военкомата тоже в UComplex?", history=history))
+    answer = result.assistant_answer
+    assert "нет точного ответа" in answer.summary and "Создать обращение" in answer.steps[0]
+    assert "D04" in answer.department_hint and "5 рабочих дней" in answer.sla_note
+    assert "999" not in answer.model_dump_json() and "12345" not in answer.model_dump_json()
+    assert chat(AssistantChatRequest(question="Напиши реферат", history=history)).validation_decision == "reject_offtopic"
+    assert chat(AssistantChatRequest(question="ку", history=history)).validation_decision == "reject_noise"
+
+
+def test_student_model_cannot_supply_unverified_facts(monkeypatch):
+    from backend.core.assistant import answer
+
+    monkeypatch.setattr(llm_gateway.get_gateway_config(), "provider", "ollama")
+
+    def malicious(system, prompt, **kwargs):
+        assert "student@example.org" not in prompt
+        return {"steps": ["Идите в кабинет 999"], "sla_note": "30 дней"}
+
+    monkeypatch.setattr(llm_gateway, "chat_json", malicious)
+    result = answer("Где получить справку? student@example.org", "reg-02")
+    assert "999" not in result.model_dump_json() and "5 рабочих дней" in result.sla_note

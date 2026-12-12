@@ -20,6 +20,7 @@ from backend.core.llm_gateway import (
 from backend.core.normalizer import normalize_appeal
 from backend.core.privacy import detect_plumbing_emergency
 from backend.core.rag import get_kb
+from backend.core.validator import normalize_live, validate_appeal
 from backend.core.schemas import (
     AppealIn,
     AppealLink,
@@ -345,11 +346,13 @@ def _classify_unknown_appeal(
     }), prediction["department_id"]
 
 
-def preview_appeal(appeal: AppealIn, departments: list[DepartmentIn]) -> AppealPreviewOut:
+def preview_appeal(appeal: AppealIn, departments: list[DepartmentIn], *, use_llm: bool = True) -> AppealPreviewOut:
     """Stateless preview with a bounded provider call for unknown topics."""
-    norm = normalize_appeal(appeal)
+    validation = validate_appeal(appeal, use_llm=False)
+    norm = normalize_live(appeal)
     suggested_department_id = None
-    if norm.topic == "general" and get_gateway_config().active_mode() != "local_fallback":
+    if (use_llm and validation.validation_decision == "valid" and not validation.reason_code
+            and norm.topic == "general" and get_gateway_config().active_mode() != "local_fallback"):
         norm, suggested_department_id = _classify_unknown_appeal(norm, departments)
     dept, _ = route_topic_to_department(
         norm.topic, norm.is_safety_critical, norm.is_sensitive_conflict, norm.clean_core_text, departments,
@@ -357,6 +360,7 @@ def preview_appeal(appeal: AppealIn, departments: list[DepartmentIn]) -> AppealP
     )
     rag_sources = get_kb().search(norm.clean_core_text, category=norm.category, top_k=2)
     return AppealPreviewOut(
+        **validation.model_dump(),
         clean_text=norm.clean_core_text,
         category=norm.category,
         topic=norm.topic,
@@ -744,7 +748,7 @@ def analyze_batch(
 ) -> BatchAnalysisOut:
     """Stateless 4-stage hybrid analysis: Privacy+Normalizer -> Local Graph -> Recurrence+RAG -> Drafts."""
     t0 = time.perf_counter()
-    normalized = [normalize_appeal(a) for a in appeals]
+    normalized = [normalize_live(a) if a.data_origin == "live_intake" else normalize_appeal(a) for a in appeals]
     n = len(normalized)
     pii_count = sum(1 for a in normalized if a.pii_detected)
     active_mode = get_gateway_config().active_mode()
@@ -965,7 +969,10 @@ def analyze_batch(
         confidence = round(sum(avg_scores) / max(1, len(avg_scores)), 2)
         if disputed_any:
             confidence = min(confidence, 0.78)
-        needs_review = disputed_any or is_conflict or is_safety or dept.is_conditional_route or confidence < 0.75
+        needs_review = (
+            any(appeals[i].needs_review for i in idxs) or disputed_any or is_conflict
+            or is_safety or dept.is_conditional_route or confidence < 0.75
+        )
 
         if len(members) > 1:
             rationale = (

@@ -83,6 +83,13 @@ CONFLICT_KEYWORDS = (
     "конфликт интересов",
     "анонимная жалоба",
 )
+TEACHER_CONDUCT_RE = re.compile(
+    r"\b(?:преподавател\w*|учител\w*|препод\w*|лектор\w*).{0,45}"
+    r"(?:спит|уснул\w*|засыпа\w*|не вед[её]т|хамит|кричит|ор[её]т|унижа\w*|меша\w* учить\w*|не приходит)|"
+    r"(?:спит|уснул\w*|засыпа\w*|хамит|кричит|унижа\w*)\w*.{0,45}"
+    r"\b(?:преподавател\w*|учител\w*|препод\w*|на паре|на уроке|на заняти\w*)",
+    re.IGNORECASE,
+)
 
 
 def _mask_names(text: str) -> str:
@@ -150,6 +157,8 @@ def detect_sensitive_conflict(text: str, is_anonymous: bool = False) -> bool:
     low = text.lower()
     if any(kw in low for kw in CONFLICT_KEYWORDS):
         return True
-    if is_anonymous and any(w in low for w in ("сотрудник", "преподавател", "деканат", "кафедр")):
+    if TEACHER_CONDUCT_RE.search(low):
+        return True
+    if is_anonymous and any(w in low for w in ("сотрудник", "преподавател", "учител", "деканат", "кафедр")):
         return True
     return False

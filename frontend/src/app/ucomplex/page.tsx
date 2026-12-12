@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useState } from "react";
 import { UComplexDemo } from "@/components/ucomplex-demo";
 import { api, errorMessage } from "@/lib/api";
@@ -36,12 +35,6 @@ export default function UComplexPage() {
 
   return (
     <div className="uc-route">
-      <header className="standalone-bar">
-        <div className="frame standalone-bar-content">
-          <strong>UComplex · ЧГУ им. А. А. Кадырова</strong>
-          <Link href="/" className="text-button">Дашборд ЧГУ →</Link>
-        </div>
-      </header>
       <UComplexDemo
         disputed={disputed}
         disputedError={disputedError}

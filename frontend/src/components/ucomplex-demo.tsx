@@ -10,10 +10,36 @@ import "@/app/mobile-ucomplex.css";
 import type { DisputedAppeal } from "@/lib/types";
 import { Composer, emptyDraft, type Draft } from "./iphone/composer";
 import {
-  mobileApi, mobileError, type AppealIntakeResult, type IncidentMatch, type StudentIncident,
+  mobileApi, mobileError, RateLimitError, type AppealIntakeResult, type IncidentMatch, type StudentIncident, type ValidationReply, type AssistantAnswer,
 } from "./iphone/mobile-api";
 import { moveTrackedAppeal, trackAppeal, updateTrackedAppeals, useTrackedAppeals, type TrackedAppeal } from "./iphone/mobile-session";
 import { MyAppeals, type ClarifiedAppeal } from "./iphone/my-appeals";
+
+type FaqTurn = { question: string; answer: AssistantAnswer };
+
+function AnswerCard({ answer }: { answer: AssistantAnswer }) {
+  const aiLabel = answer.llm_mode === "ollama" && answer.model
+    ? `ИИ-агент ЧГУ · ${answer.model}`
+    : "ИИ-агент ЧГУ · База регламентов";
+  return (
+    <article className="um-card" style={{ lineHeight: 1.5, overflowWrap: "anywhere" }}>
+      <p style={{ fontSize: 12, color: "#096f65", fontWeight: 600, margin: "0 0 4px" }}>{aiLabel}</p>
+      <h3>{answer.title}</h3>
+      <p>{answer.summary}</p>
+      <ol style={{ listStyle: "decimal", paddingInlineStart: 21, fontSize: 14 }}>
+        {answer.steps.map((step) => <li key={step}>{step}</li>)}
+      </ol>
+      {answer.sla_note && <strong style={{ fontSize: 13 }}>{answer.sla_note}</strong>}
+      {answer.department_hint && <p>{answer.department_hint}</p>}
+      {answer.sources.map((source) => source.source_url && /^https:\/\/(www\.)?chesu\.ru\//.test(source.source_url) && (
+        <a key={source.doc_id} href={source.source_url} target="_blank" rel="noopener noreferrer"
+          style={{ color: "#096f65", fontSize: 13, textDecoration: "underline" }}>
+          {source.title} ↗
+        </a>
+      ))}
+    </article>
+  );
+}
 
 type PortalSection = "events" | "disciplines" | "certificates" | "grades";
 
@@ -112,7 +138,17 @@ export function UComplexDemo({ disputed, disputedError, onRefresh }: Props) {
 
   const [assistant, setAssistant] = useState<"compose" | "match" | "activity" | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [faq, setFaq] = useState<FaqTurn[]>([]);
+  const [helped, setHelped] = useState(false);
+  const [receipt, setReceipt] = useState<{ id: number; answer: AssistantAnswer } | null>(null);
+  const latest = faq.at(-1)?.answer;
+  const lastQuestion = useRef<HTMLDivElement>(null);
+  const [turns, setTurns] = useState<{ message: string; question: string; step: 1 | 2 }[]>([]);
+  const [reply, setReply] = useState<ValidationReply | null>(null);
+  const [editing, setEditing] = useState(false);
   const [match, setMatch] = useState<IncidentMatch | null>(null);
+  const [conflictPrompt, setConflictPrompt] = useState<string | null>(null);
+  const [anonNotice, setAnonNotice] = useState("");
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -146,6 +182,10 @@ export function UComplexDemo({ disputed, disputedError, onRefresh }: Props) {
     assistantHeading.current?.focus({ preventScroll: true });
     if (assistantScroll.current) assistantScroll.current.scrollTop = 0;
   }, [assistant]);
+
+  useEffect(() => {
+    if (assistant === "compose" && faq.length) lastQuestion.current?.scrollIntoView({ block: "nearest" });
+  }, [assistant, faq]);
 
   const studentId = assistant === "activity" ? items.find((item) => item.appeal_id === selected)?.incident_id : undefined;
   const [detailRevision, setDetailRevision] = useState(0);
@@ -186,35 +226,131 @@ export function UComplexDemo({ disputed, disputedError, onRefresh }: Props) {
 
   function record(result: AppealIntakeResult, joined: boolean) {
     trackAppeal(result, joined);
+    setFaq([]);
+    setHelped(false);
+    setReceipt(result.assistant_answer ? { id: result.appeal_id, answer: result.assistant_answer } : null);
     setDraft(emptyDraft);
+    setTurns([]);
+    setReply(null);
+    setEditing(false);
     setMatch(null);
+    setConflictPrompt(null);
+    setAnonNotice("");
     setSelected(result.appeal_id);
     setDetailRevision((value) => value + 1);
     setAssistant("activity");
   }
 
-  async function intake() {
+  async function intake(confirmedText?: string, forceTicket = false, forceAnonymous?: boolean) {
+    const message = confirmedText ?? (text || "Фото проблемы от студента");
     const result = await mobileApi.intake({
-      text: text.length >= 3 ? text : ["Фото проблемы от студента", text].filter(Boolean).join(" · "),
+      text: message,
+      clarification_step: turns.at(-1)?.step ?? 0,
+      clarification_history: turns.map((turn) => turn.message),
+      force_ticket: forceTicket,
+      confirmed_formulation: !forceTicket && (confirmedText !== undefined || editing),
       author_role: "student",
-      is_anonymous: draft.anonymous,
+      is_anonymous: forceAnonymous ?? draft.anonymous,
       attachment_name: draft.photo?.name,
     });
-    record(result, false);
+    if ("appeal_id" in result) {
+      record(result, false);
+      return;
+    }
+    setAssistant("compose");
+    setHelped(false);
+    if (result.validation_decision === "assistant_answer") {
+      setFaq([{ question: message, answer: result.assistant_answer }]);
+      setDraft({ ...draft, text: "" });
+      setReply(null);
+      return;
+    }
+    setReply(result);
+    if (result.validation_decision === "needs_clarification") {
+      setTurns([...turns, { message, question: result.clarification_question, step: result.next_clarification_step }]);
+      setDraft({ ...draft, text: "" });
+    } else if (result.validation_decision === "ready_to_confirm") {
+      setDraft({ ...draft, text: result.suggested_formulation });
+    }
+  }
+
+  function escalate(extra = "") {
+    const questions = faq.map((turn) => turn.question);
+    if (extra) questions.push(extra);
+    return intake(questions.join("\n"), true);
+  }
+
+  function resolveFaq() {
+    if (!latest) return;
+    void submit(async () => {
+      await mobileApi.resolved(latest.title, latest.sources[0]?.doc_id);
+      setFaq([]);
+      setReply(null);
+      setHelped(true);
+      setDraft(emptyDraft);
+    });
   }
 
   function send() {
     void submit(async () => {
-      if (!draft.anonymous && !draft.photo) {
+      if (conflictPrompt) {
+        const combined = text ? `${conflictPrompt}\n${text}` : conflictPrompt;
+        setConflictPrompt(null);
+        await intake(combined, true, true);
+        return;
+      }
+      if (latest) {
+        const response = await mobileApi.chat({
+          question: text,
+          topic_context: latest.sources[0]?.doc_id,
+          history: faq.slice(-6).flatMap(({ question, answer }) => [
+            { role: "user" as const, text: question },
+            { role: "assistant" as const, text: answer.summary },
+          ]),
+        });
+        if (response.validation_decision !== "assistant_answer") {
+          setReply(response);
+        } else if (response.ticket_recommended) {
+          await escalate(text);
+        } else {
+          setFaq([...faq, { question: text, answer: response.assistant_answer }]);
+          setReply(null);
+          setDraft({ ...draft, text: "" });
+        }
+        return;
+      }
+      if (!turns.length && !editing && !draft.photo) {
         const preview = await mobileApi.preview(
-          { text, author_role: "student" }, AbortSignal.timeout(2500),
-        ).catch(() => undefined);
+          { text, author_role: "student", clarification_step: 0 }, AbortSignal.timeout(2500),
+        ).catch((reason) => {
+          if (reason instanceof RateLimitError) throw reason;
+          return undefined;
+        });
+        if (preview?.validation_decision === "reject_security") {
+          setReply(preview);
+          return;
+        }
+        const isConflict = preview?.category === "Конфликт интересов";
+        if (isConflict) {
+          setAnonNotice("");
+          setConflictPrompt(text);
+          setDraft((previous) => ({ ...previous, text: "" }));
+          return;
+        }
+        if (draft.anonymous) {
+          setDraft((previous) => ({ ...previous, anonymous: false }));
+          setAnonNotice(
+            "Анонимность снята: для технических и хозяйственных заявок нужен подтверждённый профиль UComplex (защита от ложных вызовов). Анонимность доступна только для конфиденциальных жалоб и конфликтов. Нажмите «Отправить» ещё раз от своего профиля.",
+          );
+          return;
+        }
         if (preview?.matching_incident && !preview.is_safety_critical && preview.intent_type === "incident") {
           setMatch(preview.matching_incident);
           setAssistant("match");
           return;
         }
       }
+      setAnonNotice("");
       await intake();
     });
   }
@@ -517,16 +653,131 @@ export function UComplexDemo({ disputed, disputedError, onRefresh }: Props) {
 
             <div className="uc-unipulse-body" ref={assistantScroll}>
               <div className="uc-unipulse-inner">
-                {assistant === "compose" && (
-                  <Composer
-                    draft={draft}
-                    error={error}
-                    busy={busy}
-                    listening={listening}
-                    onDraft={(patch) => setDraft((previous) => ({ ...previous, ...patch }))}
-                    onVoice={setListening}
-                    onIntake={send}
-                  />
+                {assistant === "compose" && reply?.validation_decision === "ready_to_confirm" && (
+                  <section className="um-page" aria-live="polite">
+                    <div className="um-card" style={{ overflowWrap: "anywhere" }}>
+                      <h3>Проверьте обращение</h3>
+                      <p>{reply.suggested_formulation}</p>
+                      {error && <p className="um-error" role="alert">{error}</p>}
+                      <div className="um-card-actions">
+                        <button className="button primary" disabled={busy}
+                          onClick={() => void submit(() => intake(reply.suggested_formulation))}>
+                          Подтвердить и отправить
+                        </button>
+                        <button className="button" disabled={busy} onClick={() => {
+                          setEditing(true);
+                          setReply(null);
+                          setError("");
+                        }}>Изменить</button>
+                      </div>
+                    </div>
+                  </section>
+                )}
+                {assistant === "compose" && reply?.validation_decision !== "ready_to_confirm" && (
+                  <>
+                    {helped && <p className="um-inline-status" role="status">Рад помочь! Если возникнет другой вопрос — напишите.</p>}
+                    {anonNotice && (
+                      <div className="um-card" role="status" aria-live="polite" style={{ borderColor: "#d97706", background: "#fffbeb" }}>
+                        <p style={{ fontSize: 12, color: "#b45309", fontWeight: 700, margin: "0 0 4px" }}>Защита от ложных вызовов</p>
+                        <p style={{ margin: 0, fontSize: 14, lineHeight: 1.45 }}>{anonNotice}</p>
+                      </div>
+                    )}
+                    {conflictPrompt && (
+                      <div className="um-page" aria-live="polite">
+                        <p style={{ justifySelf: "end", maxWidth: "85%", overflowWrap: "anywhere", borderRadius: 18, padding: "9px 15px", background: "#edf2f6" }}>
+                          {conflictPrompt}
+                        </p>
+                        <article className="um-card" style={{ lineHeight: 1.5, borderColor: "#096f65" }}>
+                          <p style={{ fontSize: 12, color: "#096f65", fontWeight: 700, margin: "0 0 4px" }}>ИИ-агент ЧГУ</p>
+                          <h3>Уточните детали обращения</h3>
+                          <p>Уточните, пожалуйста, кто именно преподаватель (и по желанию предмет или аудиторию) и пробовали ли вы решить ситуацию на месте?</p>
+                          <p style={{ fontSize: 13, color: "#475569" }}>Напишите уточнение в поле ниже или сразу отправьте заявку — обращение будет передано конфиденциально руководству без раскрытия вашего имени.</p>
+                          <div className="um-card-actions" style={{ marginTop: 10 }}>
+                            <button
+                              type="button"
+                              className="button primary"
+                              disabled={busy}
+                              onClick={() => void submit(async () => {
+                                const msg = text ? `${conflictPrompt}\n${text}` : conflictPrompt;
+                                setConflictPrompt(null);
+                                await intake(msg, true, true);
+                              })}
+                            >
+                              Отправить заявку
+                            </button>
+                            <button
+                              type="button"
+                              className="button"
+                              disabled={busy}
+                              onClick={() => setConflictPrompt(null)}
+                            >
+                              Отмена
+                            </button>
+                          </div>
+                        </article>
+                      </div>
+                    )}
+                    {latest && (
+                      <div className="um-page" aria-live="polite">
+                        {faq.map(({ question, answer }, index) => (
+                          <div key={index} ref={index === faq.length - 1 ? lastQuestion : undefined}
+                            style={{ display: "grid", gap: 12, minWidth: 0 }}>
+                            <p style={{ justifySelf: "end", maxWidth: "85%", overflowWrap: "anywhere", borderRadius: 18, padding: "9px 15px", background: "#edf2f6" }}>
+                              {question}
+                            </p>
+                            <AnswerCard answer={answer} />
+                          </div>
+                        ))}
+                        <div className="um-card-actions">
+                          <button className="button primary" disabled={busy || listening} onClick={resolveFaq}>Помогло</button>
+                          <button className="button" disabled={busy || listening}
+                            onClick={() => void submit(() => escalate())}>Не помогло — создать обращение</button>
+                        </div>
+                      </div>
+                    )}
+                    {((turns.length > 0 && !editing) || (reply && "user_message" in reply)) && (
+                      <div className="um-page" aria-live="polite" style={{ overflowWrap: "anywhere" }}>
+                        {!editing && turns.map((turn) => (
+                          <div key={turn.step} style={{ display: "grid", gap: 12 }}>
+                            <p style={{ justifySelf: "end", maxWidth: "85%", borderRadius: 18, padding: "9px 15px", background: "#edf2f6" }}>
+                              {turn.message}
+                            </p>
+                            <p>{turn.question}</p>
+                          </div>
+                        ))}
+                        {reply && "user_message" in reply && (
+                          <div className="um-card">
+                            <strong>{reply.user_message}</strong>
+                            {reply.example_hint && <p>{reply.example_hint}</p>}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {busy && (
+                      <div className="um-card" role="status" aria-live="polite" style={{ display: "flex", alignItems: "center", gap: 10, color: "#096f65", fontSize: 14, fontWeight: 500 }}>
+                        <Sparkles size={16} aria-hidden="true" />
+                        <span>ИИ-агент ЧГУ анализирует обращение и проверяет регламенты…</span>
+                      </div>
+                    )}
+                    <Composer
+                      followup={Boolean(latest)}
+                      replying={Boolean(conflictPrompt) || (turns.length > 0 && !editing)}
+                      draft={draft}
+                      error={error}
+                      busy={busy}
+                      listening={listening}
+                      onDraft={(patch) => {
+                        if (patch.text !== undefined) {
+                          setReply(null);
+                          setHelped(false);
+                          setAnonNotice("");
+                        }
+                        setDraft((previous) => ({ ...previous, ...patch }));
+                      }}
+                      onVoice={setListening}
+                      onIntake={send}
+                    />
+                  </>
                 )}
                 {assistant === "match" && match && (
                   <section className="um-page" aria-label="Подтверждение совпадения">
@@ -539,6 +790,12 @@ export function UComplexDemo({ disputed, disputedError, onRefresh }: Props) {
                       <button type="button" className="button" disabled={busy}
                         onClick={() => void submit(intake)}>Отправить отдельно</button>
                     </div>
+                  </section>
+                )}
+                {assistant === "activity" && receipt && receipt.id === selected && (
+                  <section className="um-page" role="status">
+                    <h3>Заявка №{receipt.id}</h3>
+                    <AnswerCard answer={receipt.answer} />
                   </section>
                 )}
                 {assistant === "activity" && (

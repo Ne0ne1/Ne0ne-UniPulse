@@ -125,7 +125,12 @@ def deliver_email(email: OutboxEmailOut) -> tuple[DeliveryStatus, str | None]:
         port = int(os.getenv("SMTP_PORT") or "587")
         smtp = smtplib.SMTP(host, port, timeout=8)
         try:
-            smtp.starttls(context=ssl.create_default_context())
+            try:
+                import certifi
+                cafile = certifi.where()
+            except ImportError:
+                cafile = None
+            smtp.starttls(context=ssl.create_default_context(cafile=cafile))
             smtp.login(user, password)
             smtp.send_message(message)
         finally:

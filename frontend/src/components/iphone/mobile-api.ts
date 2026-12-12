@@ -5,7 +5,23 @@ export type IntentType = "incident" | "faq" | "process_delay" | "suggestion";
 export type Priority = "critical" | "high" | "medium" | "low";
 export type IncidentStatus = "detected" | "routed" | "accepted" | "in_progress" | "verification" | "resolved" | "reopened";
 
+export type SecurityRefusal = {
+  validation_decision: "reject_security";
+  reason_code: "prompt_injection" | "text_too_long";
+  user_message: string;
+  example_hint?: null;
+};
+
+export type ValidationReply =
+  | SecurityRefusal
+  | { validation_decision: "reject_noise" | "reject_offtopic"; reason_code: string; user_message: string; example_hint: string }
+  | { validation_decision: "needs_clarification"; clarification_question: string; next_clarification_step: 1 | 2 }
+  | { validation_decision: "ready_to_confirm"; suggested_formulation: string; next_clarification_step: 1 | 2 };
+
 interface PreviewInput {
+  clarification_step?: 0 | 1 | 2;
+  clarification_history?: string[];
+  confirmed_formulation?: boolean;
   text: string;
   building?: string;
   room?: string;
@@ -13,6 +29,7 @@ interface PreviewInput {
 }
 
 export interface IntakeInput extends PreviewInput {
+  force_ticket?: boolean;
   is_anonymous: boolean;
   attachment_name?: string;
 }
@@ -25,6 +42,30 @@ export interface RagSource {
   score: number;
   source_url?: string;
   is_demo: boolean;
+}
+
+export interface AssistantAnswer {
+  title: string;
+  summary: string;
+  steps: string[];
+  sla_note: string | null;
+  department_hint: string;
+  sources: RagSource[];
+  can_followup: boolean;
+  llm_mode?: string;
+  model?: string | null;
+}
+
+interface AssistantReply {
+  validation_decision: "assistant_answer";
+  assistant_answer: AssistantAnswer;
+  ticket_recommended: boolean;
+}
+
+interface AssistantQuestion {
+  question: string;
+  topic_context?: string;
+  history: { role: "user" | "assistant"; text: string }[];
 }
 
 export interface IncidentMatch {
@@ -48,6 +89,10 @@ export interface CampusPulseItem extends IncidentMatch {
 }
 
 export interface AppealPreview {
+  validation_decision: Exclude<ValidationReply["validation_decision"], "reject_security"> | "valid" | "needs_review";
+  clarification_question?: string | null;
+  suggested_formulation?: string | null;
+  next_clarification_step: 0 | 1 | 2;
   clean_text: string;
   category: string;
   topic: string;
@@ -62,6 +107,9 @@ export interface AppealPreview {
 }
 
 export interface AppealIntakeResult {
+  assistant_answer?: AssistantAnswer | null;
+  validation_decision: "valid" | "needs_review";
+  needs_review: boolean;
   external_id: string;
   appeal_id: number;
   incident_id: number;
@@ -121,6 +169,8 @@ export interface ClarificationReceipt {
   disputed: boolean;
 }
 
+export class RateLimitError extends Error {}
+
 async function request<T>(path: string, signal?: AbortSignal, payload?: object): Promise<T> {
   const response = await fetch(`${apiBase}/api${path}`, {
     cache: "no-store",
@@ -129,6 +179,9 @@ async function request<T>(path: string, signal?: AbortSignal, payload?: object):
   });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
+    if (response.status === 429) {
+      throw new RateLimitError(typeof body?.detail === "string" ? body.detail : "Слишком много запросов. Подождите минуту и попробуйте снова.");
+    }
     throw new Error(body?.error?.message ?? `Ошибка API (${response.status}).`);
   }
   return response.json();
@@ -142,12 +195,16 @@ export function mobileError(error: unknown) {
 
 export const mobileApi = {
   preview: (input: PreviewInput, signal: AbortSignal) =>
-    request<AppealPreview>("/appeals/preview", signal, input),
+    request<AppealPreview | SecurityRefusal>("/appeals/preview", signal, input),
   pulse: (signal: AbortSignal) => request<CampusPulseItem[]>("/campus/pulse", signal),
   join: (id: number, author_role: AuthorRole, comment?: string) =>
     request<AppealIntakeResult>(`/incidents/${id}/join`, undefined, { author_role, channel: "mobile_form", comment }),
+  chat: (input: AssistantQuestion) =>
+    request<AssistantReply | Extract<ValidationReply, { user_message: string }>>("/assistant/chat", undefined, input),
+  resolved: (topic: string, doc_id?: string) =>
+    request<{ self_resolved_faq_count: number }>("/assistant/resolved", undefined, { topic, doc_id }),
   intake: (input: IntakeInput) =>
-    request<AppealIntakeResult>("/appeals/intake", undefined, { ...input, channel: "mobile_form", source: "ucomplex_widget" }),
+    request<AppealIntakeResult | ValidationReply | AssistantReply>("/appeals/intake", undefined, { ...input, channel: "mobile_form", source: "ucomplex_widget" }),
   async clarify(id: number, clarification_text: string): Promise<ClarificationReceipt> {
     const response = await request<ClarificationPayload>(`/appeals/${id}/clarify`, undefined, {
       clarification_text, source: "ucomplex_widget",
