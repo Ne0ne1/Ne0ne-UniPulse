@@ -691,29 +691,7 @@ export function UComplexDemo({ disputed, disputedError, onRefresh }: Props) {
                           <p style={{ fontSize: 12, color: "#096f65", fontWeight: 700, margin: "0 0 4px" }}>ИИ-агент ЧГУ</p>
                           <h3>Уточните детали обращения</h3>
                           <p>Уточните, пожалуйста, кто именно преподаватель (и по желанию предмет или аудиторию) и пробовали ли вы решить ситуацию на месте?</p>
-                          <p style={{ fontSize: 13, color: "#475569" }}>Напишите уточнение в поле ниже или сразу отправьте заявку — обращение будет передано конфиденциально руководству без раскрытия вашего имени.</p>
-                          <div className="um-card-actions" style={{ marginTop: 10 }}>
-                            <button
-                              type="button"
-                              className="button primary"
-                              disabled={busy}
-                              onClick={() => void submit(async () => {
-                                const msg = text ? `${conflictPrompt}\n${text}` : conflictPrompt;
-                                setConflictPrompt(null);
-                                await intake(msg, true, true);
-                              })}
-                            >
-                              Отправить заявку
-                            </button>
-                            <button
-                              type="button"
-                              className="button"
-                              disabled={busy}
-                              onClick={() => setConflictPrompt(null)}
-                            >
-                              Отмена
-                            </button>
-                          </div>
+                          <p style={{ fontSize: 13, color: "#475569", marginBottom: 0 }}>Напишите уточнение в поле ниже и отправьте — обращение будет передано конфиденциально руководству без раскрытия вашего имени.</p>
                         </article>
                       </div>
                     )}
